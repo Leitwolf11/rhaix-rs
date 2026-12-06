@@ -651,6 +651,7 @@ dependencies = [
  "proptest",
  "rustc-hash",
  "rustix",
+ "serde",
  "smallvec",
  "thiserror",
 ]

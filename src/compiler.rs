@@ -47,6 +47,15 @@ pub struct CompiledModule {
     pub entry: Chunk,
 }
 
+/// External host environment visible during compilation (registered native functions & scope globals).
+#[derive(Debug, Clone, Default)]
+pub struct CompileEnv<'a> {
+    /// Registered host function name → native index.
+    pub natives: Option<&'a FxHashMap<String, u16>>,
+    /// Scope variable name → `(slot_index, is_const)`.
+    pub globals: Option<&'a FxHashMap<String, (u32, bool)>>,
+}
+
 /// Compiles a parsed [`Program`] into a [`CompiledModule`].
 ///
 /// # Errors
@@ -54,6 +63,19 @@ pub struct CompiledModule {
 /// Returns [`RhaiXError::Compile`] or [`RhaiXError::Bytecode`] on undefined variables/functions
 /// or register overflow.
 pub fn compile(program: &Program<'_>) -> Result<CompiledModule, RhaiXError> {
+    compile_with_env(program, &CompileEnv::default())
+}
+
+/// Compiles a parsed [`Program`] with host native function and [`crate::Scope`] bindings.
+///
+/// # Errors
+///
+/// Returns [`RhaiXError::Compile`] or [`RhaiXError::Bytecode`] on undefined variables/functions,
+/// attempts to assign to a constant, or register overflow.
+pub fn compile_with_env(
+    program: &Program<'_>,
+    env: &CompileEnv<'_>,
+) -> Result<CompiledModule, RhaiXError> {
     let mut fn_indices = FxHashMap::default();
     for (idx, f) in program.functions.iter().enumerate() {
         let fn_id = u16::try_from(idx).map_err(|_| RhaiXError::Compile {
@@ -65,10 +87,10 @@ pub fn compile(program: &Program<'_>) -> Result<CompiledModule, RhaiXError> {
 
     let mut functions = Vec::with_capacity(program.functions.len());
     for f in program.functions {
-        functions.push(compile_function(f, &fn_indices)?);
+        functions.push(compile_function(f, &fn_indices, env)?);
     }
 
-    let mut builder = FnBuilder::new("<main>", 0, &fn_indices);
+    let mut builder = FnBuilder::new("<main>", 0, &fn_indices, env);
     for stmt in program.stmts {
         builder.compile_stmt(stmt)?;
     }
@@ -92,12 +114,13 @@ pub fn compile(program: &Program<'_>) -> Result<CompiledModule, RhaiXError> {
 fn compile_function(
     def: &FnDef<'_>,
     fn_indices: &FxHashMap<String, u16>,
+    env: &CompileEnv<'_>,
 ) -> Result<Chunk, RhaiXError> {
     let param_count = u16::try_from(def.params.len()).map_err(|_| RhaiXError::Compile {
         span: def.span,
         message: "too many function parameters".to_owned(),
     })?;
-    let mut builder = FnBuilder::new(def.name, param_count, fn_indices);
+    let mut builder = FnBuilder::new(def.name, param_count, fn_indices, env);
     for &param in def.params {
         let reg = builder.alloc_reg()?;
         builder.locals.insert(param.to_owned(), reg);
@@ -116,10 +139,16 @@ struct FnBuilder<'m> {
     constants: Vec<ConstValue>,
     locals: FxHashMap<String, u16>,
     fn_indices: &'m FxHashMap<String, u16>,
+    env: &'m CompileEnv<'m>,
 }
 
 impl<'m> FnBuilder<'m> {
-    fn new(name: &str, param_count: u16, fn_indices: &'m FxHashMap<String, u16>) -> Self {
+    fn new(
+        name: &str,
+        param_count: u16,
+        fn_indices: &'m FxHashMap<String, u16>,
+        env: &'m CompileEnv<'m>,
+    ) -> Self {
         Self {
             name: name.to_owned(),
             param_count,
@@ -129,6 +158,7 @@ impl<'m> FnBuilder<'m> {
             constants: Vec::new(),
             locals: FxHashMap::default(),
             fn_indices,
+            env,
         }
     }
 
@@ -265,13 +295,18 @@ impl<'m> FnBuilder<'m> {
                 Ok(dst)
             }
             Expr::Ident(name, span) => {
-                let Some(&reg) = self.locals.get(*name) else {
-                    return Err(RhaiXError::Compile {
-                        span: *span,
-                        message: format!("undefined variable `{name}`"),
-                    });
-                };
-                Ok(reg)
+                if let Some(&reg) = self.locals.get(*name) {
+                    return Ok(reg);
+                }
+                if let Some(&(slot, _)) = self.env.globals.and_then(|g| g.get(*name)) {
+                    let dst = self.alloc_reg()?;
+                    self.emit(Instruction::abx(Opcode::LoadGlobal, dst, slot))?;
+                    return Ok(dst);
+                }
+                Err(RhaiXError::Compile {
+                    span: *span,
+                    message: format!("undefined variable `{name}`"),
+                })
             }
             Expr::Unary { op, expr, .. } => {
                 let src = self.compile_expr(expr)?;
@@ -286,14 +321,24 @@ impl<'m> FnBuilder<'m> {
             Expr::Binary { op, lhs, rhs, .. } => self.compile_binary(*op, lhs, rhs),
             Expr::Assign { name, value, span } => {
                 let val_reg = self.compile_expr(value)?;
-                let Some(&slot_reg) = self.locals.get(*name) else {
-                    return Err(RhaiXError::Compile {
-                        span: *span,
-                        message: format!("cannot assign to undefined variable `{name}`"),
-                    });
-                };
-                self.emit(Instruction::abc(Opcode::Move, slot_reg, val_reg, 0))?;
-                Ok(slot_reg)
+                if let Some(&slot_reg) = self.locals.get(*name) {
+                    self.emit(Instruction::abc(Opcode::Move, slot_reg, val_reg, 0))?;
+                    return Ok(slot_reg);
+                }
+                if let Some(&(slot, is_const)) = self.env.globals.and_then(|g| g.get(*name)) {
+                    if is_const {
+                        return Err(RhaiXError::Compile {
+                            span: *span,
+                            message: format!("cannot assign to constant `{name}`"),
+                        });
+                    }
+                    self.emit(Instruction::abx(Opcode::StoreGlobal, val_reg, slot))?;
+                    return Ok(val_reg);
+                }
+                Err(RhaiXError::Compile {
+                    span: *span,
+                    message: format!("cannot assign to undefined variable `{name}`"),
+                })
             }
             Expr::Call { callee, args, span } => self.compile_call(callee, args, *span),
             Expr::Array { items, .. } => self.compile_array(items),
@@ -437,7 +482,11 @@ impl<'m> FnBuilder<'m> {
         args: &[&Expr<'_>],
         span: Span,
     ) -> Result<u16, RhaiXError> {
-        let Some(&fn_id) = self.fn_indices.get(callee) else {
+        let (opcode, fn_id) = if let Some(&id) = self.fn_indices.get(callee) {
+            (Opcode::Call, id)
+        } else if let Some(&id) = self.env.natives.and_then(|n| n.get(callee)) {
+            (Opcode::CallNative, id)
+        } else {
             return Err(RhaiXError::Compile {
                 span,
                 message: format!("undefined function `{callee}`"),
@@ -453,7 +502,7 @@ impl<'m> FnBuilder<'m> {
             self.emit(Instruction::abc(Opcode::Move, slot, ar, 0))?;
         }
         let arg_count = u16::try_from(args.len()).unwrap_or(u16::MAX);
-        self.emit(Instruction::abc(Opcode::Call, call_base, fn_id, arg_count))?;
+        self.emit(Instruction::abc(opcode, call_base, fn_id, arg_count))?;
         Ok(call_base)
     }
 }

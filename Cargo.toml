@@ -20,6 +20,7 @@ path = "src/lib.rs"
 [features]
 default = ["jit"]
 jit = ["dep:rustix"]
+serde = ["dep:serde"]
 
 [dependencies]
 bitflags = "2.9"
@@ -28,6 +29,7 @@ bumpalo-herd = "0.1"
 memchr = "2.7"
 rustc-hash = "2.1"
 rustix = { version = "1.0", features = ["mm", "param", "system"], optional = true }
+serde = { version = "1.0", default-features = false, features = ["std"], optional = true }
 smallvec = "1.14"
 thiserror = "2.0"
 

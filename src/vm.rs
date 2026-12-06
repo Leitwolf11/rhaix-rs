@@ -8,10 +8,13 @@ use smallvec::SmallVec;
 
 use crate::bytecode::{Instruction, Opcode};
 use crate::compiler::{Chunk, CompiledModule, ConstValue};
+use crate::dynamic::Dynamic;
 use crate::error::RhaiXError;
+use crate::host::NativeCallback;
 #[cfg(feature = "jit")]
 use crate::jit::{JitCode, compile_baseline};
 use crate::rc::{AarcHeap, HeapPayload};
+use crate::scope::Scope;
 use crate::value::Value;
 
 /// Number of Tier-0 calls before a hot function is promoted to Tier-1 Baseline JIT.
@@ -28,6 +31,12 @@ pub struct Vm {
     /// Cached Tier-1 compiled code per function index.
     #[cfg(feature = "jit")]
     jit_cache: Vec<Option<JitCode>>,
+    /// Registered host native functions indexed by `Opcode::CallNative` operand `B`.
+    natives: Vec<NativeCallback>,
+    /// Lookup map from host function name to index in `natives`.
+    native_indices: FxHashMap<String, u16>,
+    /// Active global/scope value slots during script execution.
+    globals: Vec<Value>,
 }
 
 impl Default for Vm {
@@ -46,7 +55,29 @@ impl Vm {
             jit_threshold: DEFAULT_JIT_THRESHOLD,
             #[cfg(feature = "jit")]
             jit_cache: Vec::new(),
+            natives: Vec::new(),
+            native_indices: FxHashMap::default(),
+            globals: Vec::new(),
         }
+    }
+
+    /// Registers a type-erased host callback under `name`, replacing any existing binding.
+    pub fn register_native(&mut self, name: impl Into<String>, callback: NativeCallback) {
+        let name = name.into();
+        if let Some(&idx) = self.native_indices.get(&name) {
+            self.natives[usize::from(idx)] = callback;
+            return;
+        }
+        if let Ok(idx) = u16::try_from(self.natives.len()) {
+            self.natives.push(callback);
+            self.native_indices.insert(name, idx);
+        }
+    }
+
+    /// Returns the map of registered host native function names to their bytecode indices.
+    #[must_use]
+    pub const fn native_indices(&self) -> &FxHashMap<String, u16> {
+        &self.native_indices
     }
 
     /// Overrides the call threshold for Tier-1 Baseline JIT compilation.
@@ -60,12 +91,48 @@ impl Vm {
     ///
     /// Returns [`RhaiXError::Runtime`] or [`RhaiXError::Bytecode`] on execution failure.
     pub fn run(&mut self, module: &CompiledModule) -> Result<Value, RhaiXError> {
+        let mut empty_scope = Scope::new();
+        self.run_with_scope(module, &mut empty_scope)
+    }
+
+    /// Executes a [`CompiledModule`] against `scope`, synchronizing mutated variables back to
+    /// `scope` on completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RhaiXError::Runtime`], [`RhaiXError::Bytecode`], or [`RhaiXError::Conversion`]
+    /// on execution failure.
+    pub fn run_with_scope(
+        &mut self,
+        module: &CompiledModule,
+        scope: &mut Scope,
+    ) -> Result<Value, RhaiXError> {
         self.call_counts.resize(module.functions.len(), 0);
         #[cfg(feature = "jit")]
         while self.jit_cache.len() < module.functions.len() {
             self.jit_cache.push(None);
         }
-        self.exec_chunk(&module.entry, module, &[])
+
+        let prev_globals = std::mem::take(&mut self.globals);
+        self.globals = scope
+            .entries()
+            .iter()
+            .map(|entry| entry.value.clone().into_value(&mut self.heap))
+            .collect();
+
+        let res = self.exec_chunk(&module.entry, module, &[]);
+
+        for (entry, &val) in scope.entries_mut().iter_mut().zip(self.globals.iter()) {
+            if !entry.is_const {
+                entry.value = Dynamic::from_value(&self.heap, val);
+            }
+        }
+        let finished_globals = std::mem::replace(&mut self.globals, prev_globals);
+        for v in finished_globals {
+            self.heap.dec_value(v);
+        }
+
+        res
     }
 
     fn call_function(
@@ -139,20 +206,12 @@ impl Vm {
                     self.write_reg(&mut regs, inst.a, v);
                 }
                 Opcode::LoadPrim => {
-                    let v = match inst.b {
-                        1 => Value::FALSE,
-                        2 => Value::TRUE,
-                        _ => Value::UNIT,
-                    };
-                    self.write_reg(&mut regs, inst.a, v);
+                    self.write_reg(&mut regs, inst.a, decode_prim(inst.b));
                 }
-                Opcode::LoadConst => {
-                    let v = match self.load_const(chunk, inst.bx() as usize) {
-                        Ok(val) => val,
-                        Err(e) => break Err(e),
-                    };
-                    self.write_reg(&mut regs, inst.a, v);
-                }
+                Opcode::LoadConst => match self.load_const(chunk, inst.bx() as usize) {
+                    Ok(val) => self.write_reg(&mut regs, inst.a, val),
+                    Err(e) => break Err(e),
+                },
                 Opcode::Move => {
                     let v = regs[usize::from(inst.b)];
                     self.heap.inc_value(v);
@@ -161,19 +220,15 @@ impl Vm {
                 Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem => {
                     let lhs = regs[usize::from(inst.b)];
                     let rhs = regs[usize::from(inst.c)];
-                    let v = match self.eval_arith(op, lhs, rhs) {
-                        Ok(val) => val,
+                    match self.eval_arith(op, lhs, rhs) {
+                        Ok(val) => self.write_reg(&mut regs, inst.a, val),
                         Err(e) => break Err(e),
-                    };
-                    self.write_reg(&mut regs, inst.a, v);
+                    }
                 }
-                Opcode::Neg => {
-                    let v = match self.eval_neg(regs[usize::from(inst.b)]) {
-                        Ok(val) => val,
-                        Err(e) => break Err(e),
-                    };
-                    self.write_reg(&mut regs, inst.a, v);
-                }
+                Opcode::Neg => match self.eval_neg(regs[usize::from(inst.b)]) {
+                    Ok(val) => self.write_reg(&mut regs, inst.a, val),
+                    Err(e) => break Err(e),
+                },
                 Opcode::Not => {
                     let src = regs[usize::from(inst.b)];
                     self.write_reg(&mut regs, inst.a, Value::from_bool(!src.is_truthy()));
@@ -197,12 +252,23 @@ impl Vm {
                         pc = apply_jump(pc, inst.sbx())?;
                     }
                 }
-                Opcode::Call => {
-                    let ret = match self.exec_call(&regs, inst, module) {
-                        Ok(v) => v,
-                        Err(e) => break Err(e),
-                    };
-                    self.write_reg(&mut regs, inst.a, ret);
+                Opcode::Call => match self.exec_call(&regs, inst, module) {
+                    Ok(v) => self.write_reg(&mut regs, inst.a, v),
+                    Err(e) => break Err(e),
+                },
+                Opcode::CallNative => match self.exec_call_native(&regs, inst) {
+                    Ok(v) => self.write_reg(&mut regs, inst.a, v),
+                    Err(e) => break Err(e),
+                },
+                Opcode::LoadGlobal => match self.load_global(inst.bx() as usize) {
+                    Ok(v) => self.write_reg(&mut regs, inst.a, v),
+                    Err(e) => break Err(e),
+                },
+                Opcode::StoreGlobal => {
+                    if let Err(e) = self.store_global(inst.bx() as usize, regs[usize::from(inst.a)])
+                    {
+                        break Err(e);
+                    }
                 }
                 Opcode::NewArray => {
                     let val = self.alloc_array(&regs, usize::from(inst.b), usize::from(inst.c));
@@ -256,6 +322,45 @@ impl Vm {
         let call_args: SmallVec<[Value; 8]> =
             regs[base + 1..=base + arg_count].iter().copied().collect();
         self.call_function(fn_id, module, &call_args)
+    }
+
+    fn exec_call_native(&mut self, regs: &[Value], inst: Instruction) -> Result<Value, RhaiXError> {
+        let base = usize::from(inst.a);
+        let native_id = usize::from(inst.b);
+        let arg_count = usize::from(inst.c);
+        let dyn_args: SmallVec<[Dynamic; 8]> = regs[base + 1..=base + arg_count]
+            .iter()
+            .map(|&v| Dynamic::from_value(&self.heap, v))
+            .collect();
+        let Some(callback) = self.natives.get(native_id) else {
+            return Err(RhaiXError::Runtime {
+                message: format!("invalid native function index {native_id}"),
+            });
+        };
+        let dyn_ret = callback(&dyn_args)?;
+        Ok(dyn_ret.into_value(&mut self.heap))
+    }
+
+    fn load_global(&self, slot: usize) -> Result<Value, RhaiXError> {
+        let Some(&val) = self.globals.get(slot) else {
+            return Err(RhaiXError::Runtime {
+                message: format!("scope slot {slot} out of bounds"),
+            });
+        };
+        self.heap.inc_value(val);
+        Ok(val)
+    }
+
+    fn store_global(&mut self, slot: usize, val: Value) -> Result<(), RhaiXError> {
+        let Some(target) = self.globals.get_mut(slot) else {
+            return Err(RhaiXError::Runtime {
+                message: format!("scope slot {slot} out of bounds"),
+            });
+        };
+        self.heap.inc_value(val);
+        let old = std::mem::replace(target, val);
+        self.heap.dec_value(old);
+        Ok(())
     }
 
     fn load_const(&mut self, chunk: &Chunk, cid: usize) -> Result<Value, RhaiXError> {
@@ -434,6 +539,14 @@ impl Vm {
                 message: "value is not indexable".to_owned(),
             }),
         }
+    }
+}
+
+const fn decode_prim(tag: u16) -> Value {
+    match tag {
+        1 => Value::FALSE,
+        2 => Value::TRUE,
+        _ => Value::UNIT,
     }
 }
 

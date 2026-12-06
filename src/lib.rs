@@ -3,31 +3,44 @@
 
 //! `RhaiX` (`rhaix-rs`): A custom Rhai implementation in Rust.
 //!
-//! Features a handwritten lexer, `bumpalo` Pratt parser, variable-length 32/64-bit register
-//! bytecode VM, AARC + Bacon-Rajan cycle collector, and optional Tier-1 Baseline JIT
-//! (`default = ["jit"]`).
+//! Features a handwritten lexer, `bumpalo` / `bumpalo-herd` Pratt parser, variable-length
+//! 32/64-bit register bytecode VM, AARC + synchronous Bacon-Rajan cycle collector, Rust host
+//! interop (`Dynamic`, `Scope`, `Engine::register_fn`), optional `serde` integration
+//! (`feature = "serde"`), and optional Tier-1 Baseline JIT (`default = ["jit"]`).
 
 pub mod ast;
 pub mod bytecode;
 pub mod compiler;
+pub mod dynamic;
 pub mod error;
+pub mod host;
 #[cfg(feature = "jit")]
 pub mod jit;
 pub mod lexer;
 pub mod parser;
 pub mod rc;
+pub mod scope;
+#[cfg(feature = "serde")]
+pub mod serde_bridge;
 pub mod span;
 pub mod value;
 pub mod vm;
 
 use bumpalo::Bump;
 use bumpalo_herd::Herd;
-pub use compiler::CompiledModule;
+pub use compiler::{CompileEnv, CompiledModule};
+pub use dynamic::{Dynamic, FromDynamic};
 pub use error::RhaiXError;
+pub use host::{IntoNativeResult, NativeCallback, RegisterNativeFn};
 pub use rc::AarcHeap;
+pub use scope::{Scope, ScopeEntry};
+#[cfg(feature = "serde")]
+pub use serde_bridge::{from_dynamic, to_dynamic};
 pub use span::Span;
 pub use value::{ObjId, Value};
 pub use vm::Vm;
+
+use rustc_hash::FxHashMap;
 
 /// High-level `RhaiX` scripting engine entry point.
 #[derive(Default)]
@@ -42,7 +55,16 @@ impl Engine {
         Self { vm: Vm::new() }
     }
 
-    /// Compiles `source` into a reusable [`CompiledModule`].
+    /// Registers a host Rust function or closure callable from Rhai scripts.
+    pub fn register_fn<Args, Ret, F>(&mut self, name: impl Into<String>, func: F) -> &mut Self
+    where
+        F: RegisterNativeFn<Args, Ret>,
+    {
+        self.vm.register_native(name, func.into_callback());
+        self
+    }
+
+    /// Compiles `source` into a reusable [`CompiledModule`] with access to registered host functions.
     ///
     /// # Errors
     ///
@@ -50,7 +72,31 @@ impl Engine {
     pub fn compile(&self, source: &str) -> Result<CompiledModule, RhaiXError> {
         let arena = Bump::new();
         let program = parser::parse(&arena, source)?;
-        compiler::compile(&program)
+        let env = CompileEnv {
+            natives: Some(self.vm.native_indices()),
+            globals: None,
+        };
+        compiler::compile_with_env(&program, &env)
+    }
+
+    /// Compiles `source` against a [`Scope`] and registered host functions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RhaiXError`] on lex, parse, or compile failure.
+    pub fn compile_with_scope(
+        &self,
+        scope: &Scope,
+        source: &str,
+    ) -> Result<CompiledModule, RhaiXError> {
+        let arena = Bump::new();
+        let program = parser::parse(&arena, source)?;
+        let globals = scope_global_map(scope);
+        let env = CompileEnv {
+            natives: Some(self.vm.native_indices()),
+            globals: Some(&globals),
+        };
+        compiler::compile_with_env(&program, &env)
     }
 
     /// Compiles `source` using a pooled [`bumpalo_herd::Herd`] AST arena.
@@ -63,10 +109,14 @@ impl Engine {
     pub fn compile_in_herd(&self, herd: &Herd, source: &str) -> Result<CompiledModule, RhaiXError> {
         let member = herd.get();
         let program = parser::parse_in_herd(&member, source)?;
-        compiler::compile(&program)
+        let env = CompileEnv {
+            natives: Some(self.vm.native_indices()),
+            globals: None,
+        };
+        compiler::compile_with_env(&program, &env)
     }
 
-    /// Compiles and evaluates `source`, returning the resulting [`Value`].
+    /// Compiles and evaluates `source`, returning the raw VM [`Value`].
     ///
     /// # Errors
     ///
@@ -74,6 +124,59 @@ impl Engine {
     pub fn eval(&mut self, source: &str) -> Result<Value, RhaiXError> {
         let module = self.compile(source)?;
         self.vm.run(&module)
+    }
+
+    /// Compiles and evaluates `source`, returning an owned [`Dynamic`] value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RhaiXError`] on lex, parse, compile, or runtime failure.
+    pub fn eval_dynamic(&mut self, source: &str) -> Result<Dynamic, RhaiXError> {
+        let val = self.eval(source)?;
+        let out = Dynamic::from_value(&self.vm.heap, val);
+        self.vm.heap.dec_value(val);
+        Ok(out)
+    }
+
+    /// Compiles and evaluates `source`, converting the result into `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RhaiXError`] on lex, parse, compile, runtime, or type conversion failure.
+    pub fn eval_as<T: FromDynamic>(&mut self, source: &str) -> Result<T, RhaiXError> {
+        let dyn_val = self.eval_dynamic(source)?;
+        T::from_dynamic(dyn_val)
+    }
+
+    /// Compiles and evaluates `source` with `scope`, updating mutable scope variables on exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RhaiXError`] on lex, parse, compile, or runtime failure.
+    pub fn eval_with_scope(
+        &mut self,
+        scope: &mut Scope,
+        source: &str,
+    ) -> Result<Dynamic, RhaiXError> {
+        let module = self.compile_with_scope(scope, source)?;
+        let val = self.vm.run_with_scope(&module, scope)?;
+        let out = Dynamic::from_value(&self.vm.heap, val);
+        self.vm.heap.dec_value(val);
+        Ok(out)
+    }
+
+    /// Compiles and evaluates `source` with `scope`, converting the result into `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RhaiXError`] on lex, parse, compile, runtime, or type conversion failure.
+    pub fn eval_with_scope_as<T: FromDynamic>(
+        &mut self,
+        scope: &mut Scope,
+        source: &str,
+    ) -> Result<T, RhaiXError> {
+        let dyn_val = self.eval_with_scope(scope, source)?;
+        T::from_dynamic(dyn_val)
     }
 
     /// Returns a shared reference to the underlying [`Vm`] and its [`AarcHeap`].
@@ -86,6 +189,16 @@ impl Engine {
     pub const fn vm_mut(&mut self) -> &mut Vm {
         &mut self.vm
     }
+}
+
+fn scope_global_map(scope: &Scope) -> FxHashMap<String, (u32, bool)> {
+    let mut globals = FxHashMap::default();
+    for (idx, entry) in scope.entries().iter().enumerate() {
+        if let Ok(slot) = u32::try_from(idx) {
+            globals.insert(entry.name.clone(), (slot, entry.is_const));
+        }
+    }
+    globals
 }
 
 #[cfg(test)]
@@ -110,6 +223,31 @@ mod tests {
         )?;
         // sum_{i=0..12} (i + 6) = 66 + 72 = 138
         assert_eq!(engine.vm().heap.as_int(val), Some(138));
+        Ok(())
+    }
+
+    #[test]
+    fn host_register_fn_and_scope_roundtrip() -> Result<(), RhaiXError> {
+        let mut engine = Engine::new();
+        engine.register_fn("scale", |x: i64, factor: i64| x * factor);
+        engine.register_fn("greet", |name: String| format!("Hello, {name}!"));
+
+        let mut scope = Scope::new();
+        scope.push("counter", 10_i64);
+        scope.push_constant("FACTOR", 3_i64);
+
+        let greeting: String = engine.eval_with_scope_as(
+            &mut scope,
+            r#"
+            counter = scale(counter, FACTOR) + 5;
+            greet("RhaiX")
+            "#,
+        )?;
+        assert_eq!(greeting, "Hello, RhaiX!");
+        assert_eq!(scope.get_value::<i64>("counter")?, Some(35));
+
+        let err = engine.eval_with_scope(&mut scope, "FACTOR = 99;");
+        assert!(err.is_err());
         Ok(())
     }
 

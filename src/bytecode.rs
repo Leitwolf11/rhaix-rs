@@ -125,6 +125,8 @@ pub enum Opcode {
     LoadShared = 30,
     /// `*Shared(R[A]) = R[B]`
     StoreShared = 31,
+    /// Call registered host function `B` with `C` arguments starting at `R[A + 1]`, storing result in `R[A]`.
+    CallNative = 32,
 }
 
 impl Opcode {
@@ -164,6 +166,7 @@ impl Opcode {
             29 => Some(Self::MakeShared),
             30 => Some(Self::LoadShared),
             31 => Some(Self::StoreShared),
+            32 => Some(Self::CallNative),
             _ => None,
         }
     }
