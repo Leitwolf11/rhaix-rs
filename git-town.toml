@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 RhaiX's Contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[branches]
+main = "main"
+perennials = []
+
+[create]
+new-branch-type = "feature"
+
+[hosting]
+forge-type = "github"
+origin-hostname = "github.com"
+github-connector = "gh"
+
+[ship]
+strategy = "api"
+delete-tracking-branch = false
+
+[sync]
+feature-strategy = "rebase"
+perennial-strategy = "ff-only"
+prototype-strategy = "rebase"
+tags = true
+upstream = true

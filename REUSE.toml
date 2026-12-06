@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 RhaiX's Contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+version = 1
+
+[[annotations]]
+path = [
+    "Cargo.lock",
+    "**/snapshots/**",
+    "**/*.snap",
+]
+SPDX-FileCopyrightText = "2026 RhaiX's Contributors"
+SPDX-License-Identifier = "Apache-2.0 OR MIT"

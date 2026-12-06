@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 RhaiX's Contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]

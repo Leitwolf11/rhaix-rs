@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: 2026 RhaiX's Contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "rhaix-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/Leitwolf11/rhaix-rs"
+authors = ["RhaiX's Contributors"]
+description = "RhaiX: A custom Rhai implementation with a 32/64-bit register VM, AARC + Bacon-Rajan cycle collector, and Tier-1 baseline JIT"
+keywords = ["rhai", "scripting", "vm", "jit", "bytecode"]
+categories = ["compilers", "memory-management", "parser-implementations"]
+
+[lib]
+name = "rhaix"
+path = "src/lib.rs"
+
+[features]
+default = ["jit"]
+jit = ["dep:rustix"]
+
+[dependencies]
+bitflags = "2.9"
+bumpalo = { version = "3.17", features = ["collections"] }
+bumpalo-herd = "0.1"
+memchr = "2.7"
+rustc-hash = "2.1"
+rustix = { version = "1.0", features = ["mm", "param", "system"], optional = true }
+smallvec = "1.14"
+thiserror = "2.0"
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+insta = { version = "1.42", features = ["json"] }
+proptest = "1.6"
+
+[[bench]]
+name = "vm_bench"
+harness = false
+
+[lints.rust]
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+multiple_crate_versions = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
