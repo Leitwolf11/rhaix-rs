@@ -46,6 +46,12 @@ pub enum RhaiXError {
         /// Human-readable description.
         message: String,
     },
+    /// Type conversion or `serde` serialization/deserialization error.
+    #[error("conversion error: {message}")]
+    Conversion {
+        /// Human-readable description.
+        message: String,
+    },
 }
 
 impl RhaiXError {
@@ -56,7 +62,7 @@ impl RhaiXError {
             Self::Lex { span, .. } | Self::Parse { span, .. } | Self::Compile { span, .. } => {
                 Some(*span)
             }
-            Self::Runtime { .. } | Self::Bytecode { .. } => None,
+            Self::Runtime { .. } | Self::Bytecode { .. } | Self::Conversion { .. } => None,
         }
     }
 }
