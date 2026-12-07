@@ -56,6 +56,13 @@ pub enum HeapPayload {
     Map(FxHashMap<String, Value>),
     /// Mutable shared cell (e.g. Rhai `Shared<Dynamic>` / closure capture — cycle-capable).
     Shared(Value),
+    /// Closure referencing compiled function `fn_id` and its captured `Shared` / value cells.
+    Closure {
+        /// Index into `CompiledModule::functions`.
+        fn_id: u16,
+        /// Captured environment values (typically `Shared` cells).
+        captures: Vec<Value>,
+    },
 }
 
 impl HeapPayload {
@@ -85,6 +92,13 @@ impl HeapPayload {
             Self::Shared(v) => {
                 if let Some(id) = v.as_obj() {
                     out.push(id);
+                }
+            }
+            Self::Closure { captures, .. } => {
+                for v in captures {
+                    if let Some(id) = v.as_obj() {
+                        out.push(id);
+                    }
                 }
             }
         }
@@ -278,6 +292,37 @@ impl AarcHeap {
         };
         self.dec_ref(arr_id);
         Some(self.alloc(HeapPayload::Array(cloned)))
+    }
+
+    /// Copy-on-Write helper for `Array::pop`: pops in place if `rc == 1`, otherwise clones.
+    ///
+    /// Returns `(updated_arr_id, popped_value)` where `popped_value` has its reference count
+    /// transferred to the caller (or [`Value::UNIT`] if empty).
+    pub fn array_pop_cow(&mut self, arr_id: ObjId) -> Option<(ObjId, Value)> {
+        let rc = self.slots.get(arr_id.0 as usize)?.as_ref()?.rc();
+        if rc == 1 {
+            if let Some(Some(slot)) = self.slots.get_mut(arr_id.0 as usize)
+                && let HeapPayload::Array(vec) = &mut slot.payload
+            {
+                let popped = vec.pop().unwrap_or(Value::UNIT);
+                return Some((arr_id, popped));
+            }
+            return None;
+        }
+        let (cloned, popped) = match self.get(arr_id)? {
+            HeapPayload::Array(vec) => {
+                let mut next = vec.clone();
+                let popped = next.pop().unwrap_or(Value::UNIT);
+                for &v in &next {
+                    self.inc_value(v);
+                }
+                self.inc_value(popped);
+                (next, popped)
+            }
+            _ => return None,
+        };
+        self.dec_ref(arr_id);
+        Some((self.alloc(HeapPayload::Array(cloned)), popped))
     }
 
     /// Updates a `Shared` cell in place, properly maintaining AARC reference counts.

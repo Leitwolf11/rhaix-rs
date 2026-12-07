@@ -120,7 +120,7 @@ impl Vm {
             .map(|entry| entry.value.clone().into_value(&mut self.heap))
             .collect();
 
-        let res = self.exec_chunk(&module.entry, module, &[]);
+        let res = self.exec_chunk(&module.entry, module, &[], &[]);
 
         for (entry, &val) in scope.entries_mut().iter_mut().zip(self.globals.iter()) {
             if !entry.is_const {
@@ -174,7 +174,7 @@ impl Vm {
             }
         }
 
-        self.exec_chunk(chunk, module, args)
+        self.exec_chunk(chunk, module, args, &[])
     }
 
     fn exec_chunk(
@@ -182,12 +182,20 @@ impl Vm {
         chunk: &Chunk,
         module: &CompiledModule,
         args: &[Value],
+        captures: &[Value],
     ) -> Result<Value, RhaiXError> {
         let mut regs: SmallVec<[Value; 32]> =
             smallvec::smallvec![Value::UNIT; usize::from(chunk.max_regs)];
-        for (i, &arg) in args.iter().take(usize::from(chunk.param_count)).enumerate() {
+        let param_count = usize::from(chunk.param_count);
+        for (i, &arg) in args.iter().take(param_count).enumerate() {
             self.heap.inc_value(arg);
             regs[i] = arg;
+        }
+        for (i, &cap) in captures.iter().enumerate() {
+            if let Some(slot) = regs.get_mut(param_count + i) {
+                self.heap.inc_value(cap);
+                *slot = cap;
+            }
         }
 
         let mut pc = 0usize;
@@ -201,47 +209,7 @@ impl Vm {
 
             match op {
                 Opcode::Nop => {}
-                Opcode::LoadInt => {
-                    let v = self.heap.value_from_int(i64::from(inst.sbx()));
-                    self.write_reg(&mut regs, inst.a, v);
-                }
-                Opcode::LoadPrim => {
-                    self.write_reg(&mut regs, inst.a, decode_prim(inst.b));
-                }
-                Opcode::LoadConst => match self.load_const(chunk, inst.bx() as usize) {
-                    Ok(val) => self.write_reg(&mut regs, inst.a, val),
-                    Err(e) => break Err(e),
-                },
-                Opcode::Move => {
-                    let v = regs[usize::from(inst.b)];
-                    self.heap.inc_value(v);
-                    self.write_reg(&mut regs, inst.a, v);
-                }
-                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem => {
-                    let lhs = regs[usize::from(inst.b)];
-                    let rhs = regs[usize::from(inst.c)];
-                    match self.eval_arith(op, lhs, rhs) {
-                        Ok(val) => self.write_reg(&mut regs, inst.a, val),
-                        Err(e) => break Err(e),
-                    }
-                }
-                Opcode::Neg => match self.eval_neg(regs[usize::from(inst.b)]) {
-                    Ok(val) => self.write_reg(&mut regs, inst.a, val),
-                    Err(e) => break Err(e),
-                },
-                Opcode::Not => {
-                    let src = regs[usize::from(inst.b)];
-                    self.write_reg(&mut regs, inst.a, Value::from_bool(!src.is_truthy()));
-                }
-                Opcode::Eq | Opcode::Ne | Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge => {
-                    let lhs = regs[usize::from(inst.b)];
-                    let rhs = regs[usize::from(inst.c)];
-                    let v = self.eval_cmp(op, lhs, rhs);
-                    self.write_reg(&mut regs, inst.a, Value::from_bool(v));
-                }
-                Opcode::Jmp => {
-                    pc = apply_jump(pc, inst.sbx())?;
-                }
+                Opcode::Jmp => pc = apply_jump(pc, inst.sbx())?,
                 Opcode::JmpIfFalse => {
                     if !regs[usize::from(inst.a)].is_truthy() {
                         pc = apply_jump(pc, inst.sbx())?;
@@ -252,48 +220,15 @@ impl Vm {
                         pc = apply_jump(pc, inst.sbx())?;
                     }
                 }
-                Opcode::Call => match self.exec_call(&regs, inst, module) {
-                    Ok(v) => self.write_reg(&mut regs, inst.a, v),
-                    Err(e) => break Err(e),
-                },
-                Opcode::CallNative => match self.exec_call_native(&regs, inst) {
-                    Ok(v) => self.write_reg(&mut regs, inst.a, v),
-                    Err(e) => break Err(e),
-                },
-                Opcode::LoadGlobal => match self.load_global(inst.bx() as usize) {
-                    Ok(v) => self.write_reg(&mut regs, inst.a, v),
-                    Err(e) => break Err(e),
-                },
-                Opcode::StoreGlobal => {
-                    if let Err(e) = self.store_global(inst.bx() as usize, regs[usize::from(inst.a)])
-                    {
-                        break Err(e);
-                    }
-                }
-                Opcode::NewArray => {
-                    let val = self.alloc_array(&regs, usize::from(inst.b), usize::from(inst.c));
-                    self.write_reg(&mut regs, inst.a, val);
-                }
-                Opcode::NewMap => {
-                    let val = self.alloc_map(&regs, usize::from(inst.b), usize::from(inst.c));
-                    self.write_reg(&mut regs, inst.a, val);
-                }
-                Opcode::GetIndex => {
-                    let target = regs[usize::from(inst.b)];
-                    let index = regs[usize::from(inst.c)];
-                    let v = self.eval_get_index(target, index)?;
-                    self.heap.inc_value(v);
-                    self.write_reg(&mut regs, inst.a, v);
-                }
                 Opcode::Ret => {
                     let ret = regs[usize::from(inst.a)];
                     self.heap.inc_value(ret);
                     break Ok(ret);
                 }
                 _ => {
-                    break Err(RhaiXError::Runtime {
-                        message: format!("unimplemented opcode {op:?}"),
-                    });
+                    if let Err(e) = self.exec_non_branch(op, inst, chunk, module, &mut regs) {
+                        break Err(e);
+                    }
                 }
             }
         };
@@ -302,6 +237,109 @@ impl Vm {
             self.heap.dec_value(v);
         }
         result
+    }
+
+    fn exec_non_branch(
+        &mut self,
+        op: Opcode,
+        inst: Instruction,
+        chunk: &Chunk,
+        module: &CompiledModule,
+        regs: &mut [Value],
+    ) -> Result<(), RhaiXError> {
+        match op {
+            Opcode::LoadInt => {
+                let v = self.heap.value_from_int(i64::from(inst.sbx()));
+                self.write_reg(regs, inst.a, v);
+            }
+            Opcode::LoadPrim => self.write_reg(regs, inst.a, decode_prim(inst.b)),
+            Opcode::LoadConst => {
+                let val = self.load_const(chunk, inst.bx() as usize)?;
+                self.write_reg(regs, inst.a, val);
+            }
+            Opcode::Move => {
+                let v = regs[usize::from(inst.b)];
+                self.heap.inc_value(v);
+                self.write_reg(regs, inst.a, v);
+            }
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem => {
+                let val =
+                    self.eval_arith(op, regs[usize::from(inst.b)], regs[usize::from(inst.c)])?;
+                self.write_reg(regs, inst.a, val);
+            }
+            Opcode::Neg => {
+                let val = self.eval_neg(regs[usize::from(inst.b)])?;
+                self.write_reg(regs, inst.a, val);
+            }
+            Opcode::Not => {
+                let src = regs[usize::from(inst.b)];
+                self.write_reg(regs, inst.a, Value::from_bool(!src.is_truthy()));
+            }
+            Opcode::Eq | Opcode::Ne | Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge => {
+                let v = self.eval_cmp(op, regs[usize::from(inst.b)], regs[usize::from(inst.c)]);
+                self.write_reg(regs, inst.a, Value::from_bool(v));
+            }
+            Opcode::Call => {
+                let v = self.exec_call(regs, inst, module)?;
+                self.write_reg(regs, inst.a, v);
+            }
+            Opcode::CallNative => {
+                let v = self.exec_call_native(regs, inst)?;
+                self.write_reg(regs, inst.a, v);
+            }
+            Opcode::CallMethod => {
+                let v = self.exec_call_method(regs, inst, chunk, module)?;
+                self.write_reg(regs, inst.a, v);
+            }
+            Opcode::LoadGlobal => {
+                let v = self.load_global(inst.bx() as usize)?;
+                self.write_reg(regs, inst.a, v);
+            }
+            Opcode::StoreGlobal => {
+                self.store_global(inst.bx() as usize, regs[usize::from(inst.a)])?;
+            }
+            Opcode::NewArray => {
+                let val = self.alloc_array(regs, usize::from(inst.b), usize::from(inst.c));
+                self.write_reg(regs, inst.a, val);
+            }
+            Opcode::NewMap => {
+                let val = self.alloc_map(regs, usize::from(inst.b), usize::from(inst.c));
+                self.write_reg(regs, inst.a, val);
+            }
+            Opcode::GetIndex => {
+                let v =
+                    self.eval_get_index(regs[usize::from(inst.b)], regs[usize::from(inst.c)])?;
+                self.heap.inc_value(v);
+                self.write_reg(regs, inst.a, v);
+            }
+            Opcode::Len => {
+                let v = self.eval_len(regs[usize::from(inst.b)])?;
+                self.write_reg(regs, inst.a, v);
+            }
+            Opcode::MakeShared => {
+                let inner = regs[usize::from(inst.b)];
+                self.heap.inc_value(inner);
+                let id = self.heap.alloc(HeapPayload::Shared(inner));
+                self.write_reg(regs, inst.a, Value::from_obj(id));
+            }
+            Opcode::LoadShared => {
+                let v = self.eval_load_shared(regs[usize::from(inst.b)])?;
+                self.write_reg(regs, inst.a, v);
+            }
+            Opcode::StoreShared => {
+                self.eval_store_shared(regs[usize::from(inst.a)], regs[usize::from(inst.b)])?;
+            }
+            Opcode::MakeClosure => {
+                let v = self.exec_make_closure(regs, inst);
+                self.write_reg(regs, inst.a, v);
+            }
+            _ => {
+                return Err(RhaiXError::Runtime {
+                    message: format!("unimplemented opcode {op:?}"),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn write_reg(&mut self, regs: &mut [Value], reg: u16, val: Value) {
@@ -361,6 +399,247 @@ impl Vm {
         let old = std::mem::replace(target, val);
         self.heap.dec_value(old);
         Ok(())
+    }
+
+    fn eval_len(&mut self, val: Value) -> Result<Value, RhaiXError> {
+        let Some(id) = val.as_obj() else {
+            return Err(RhaiXError::Runtime {
+                message: "cannot take length of primitive value".to_owned(),
+            });
+        };
+        let len = match self.heap.get(id) {
+            Some(HeapPayload::Array(v)) => v.len(),
+            Some(HeapPayload::Map(m)) => m.len(),
+            Some(HeapPayload::Str(s)) => s.chars().count(),
+            _ => {
+                return Err(RhaiXError::Runtime {
+                    message: "value does not have a length".to_owned(),
+                });
+            }
+        };
+        Ok(self
+            .heap
+            .value_from_int(i64::try_from(len).unwrap_or(i64::MAX)))
+    }
+
+    fn eval_load_shared(&self, cell: Value) -> Result<Value, RhaiXError> {
+        let Some(id) = cell.as_obj() else {
+            return Err(RhaiXError::Runtime {
+                message: "expected Shared cell".to_owned(),
+            });
+        };
+        if let Some(HeapPayload::Shared(inner)) = self.heap.get(id) {
+            let v = *inner;
+            self.heap.inc_value(v);
+            Ok(v)
+        } else {
+            Err(RhaiXError::Runtime {
+                message: "expected Shared cell".to_owned(),
+            })
+        }
+    }
+
+    fn eval_store_shared(&mut self, cell: Value, new_val: Value) -> Result<(), RhaiXError> {
+        let Some(id) = cell.as_obj() else {
+            return Err(RhaiXError::Runtime {
+                message: "expected Shared cell".to_owned(),
+            });
+        };
+        if self.heap.shared_set(id, new_val) {
+            Ok(())
+        } else {
+            Err(RhaiXError::Runtime {
+                message: "failed to update Shared cell".to_owned(),
+            })
+        }
+    }
+
+    fn exec_make_closure(&mut self, regs: &[Value], inst: Instruction) -> Value {
+        let base = usize::from(inst.a);
+        let fn_id = inst.b;
+        let cap_count = usize::from(inst.c);
+        let mut captures = Vec::with_capacity(cap_count);
+        for &v in &regs[base + 1..=base + cap_count] {
+            self.heap.inc_value(v);
+            captures.push(v);
+        }
+        let id = self.heap.alloc(HeapPayload::Closure { fn_id, captures });
+        Value::from_obj(id)
+    }
+
+    fn exec_call_method(
+        &mut self,
+        regs: &mut [Value],
+        inst: Instruction,
+        chunk: &Chunk,
+        module: &CompiledModule,
+    ) -> Result<Value, RhaiXError> {
+        let base = usize::from(inst.a);
+        let method_name = match chunk.constants.get(usize::from(inst.b)) {
+            Some(ConstValue::Str(s)) => s.as_str(),
+            _ => {
+                return Err(RhaiXError::Bytecode {
+                    message: "invalid method name constant".to_owned(),
+                });
+            }
+        };
+        let arg_count = usize::from(inst.c);
+        let recv = regs[base + 1];
+        let args: SmallVec<[Value; 8]> = regs[base + 2..base + 2 + arg_count]
+            .iter()
+            .copied()
+            .collect();
+
+        match method_name {
+            "len" if args.is_empty() => self.eval_len(recv),
+            "is_empty" if args.is_empty() => {
+                let len = self.eval_len(recv)?;
+                Ok(Value::from_bool(self.heap.as_int(len) == Some(0)))
+            }
+            "to_string" if args.is_empty() => {
+                let s = self.format_value(recv);
+                Ok(Value::from_obj(self.heap.alloc(HeapPayload::Str(s))))
+            }
+            "push" if args.len() == 1 => {
+                let Some(arr_id) = recv.as_obj() else {
+                    return Err(RhaiXError::Runtime {
+                        message: "`push` requires an array receiver".to_owned(),
+                    });
+                };
+                let Some(updated) = self.heap.array_push_cow(arr_id, args[0]) else {
+                    return Err(RhaiXError::Runtime {
+                        message: "`push` requires an array receiver".to_owned(),
+                    });
+                };
+                // `array_push_cow` consumed one ref on `arr_id` and returned an owned `updated`.
+                regs[base + 1] = Value::from_obj(updated);
+                Ok(Value::UNIT)
+            }
+            "pop" if args.is_empty() => {
+                let Some(arr_id) = recv.as_obj() else {
+                    return Err(RhaiXError::Runtime {
+                        message: "`pop` requires an array receiver".to_owned(),
+                    });
+                };
+                let Some((updated, popped)) = self.heap.array_pop_cow(arr_id) else {
+                    return Err(RhaiXError::Runtime {
+                        message: "`pop` requires an array receiver".to_owned(),
+                    });
+                };
+                regs[base + 1] = Value::from_obj(updated);
+                Ok(popped)
+            }
+            "contains" if args.len() == 1 => self.eval_method_contains(recv, args[0]),
+            "call" => self.eval_closure_call(recv, &args, module),
+            other => {
+                // UFCS fallback to registered host native functions: `x.foo(a)` -> `foo(x, a)`
+                if let Some(&native_id) = self.native_indices.get(other) {
+                    let mut dyn_args = SmallVec::<[Dynamic; 8]>::with_capacity(args.len() + 1);
+                    dyn_args.push(Dynamic::from_value(&self.heap, recv));
+                    for &a in &args {
+                        dyn_args.push(Dynamic::from_value(&self.heap, a));
+                    }
+                    let out = self.natives[usize::from(native_id)](&dyn_args)?;
+                    return Ok(out.into_value(&mut self.heap));
+                }
+                Err(RhaiXError::Runtime {
+                    message: format!("unknown method `{other}`"),
+                })
+            }
+        }
+    }
+
+    fn eval_method_contains(&self, recv: Value, needle: Value) -> Result<Value, RhaiXError> {
+        let Some(id) = recv.as_obj() else {
+            return Err(RhaiXError::Runtime {
+                message: "`contains` requires a map, array, or string".to_owned(),
+            });
+        };
+        let found = match self.heap.get(id) {
+            Some(HeapPayload::Map(map)) => needle
+                .as_obj()
+                .and_then(|nid| self.heap.get(nid))
+                .and_then(|p| match p {
+                    HeapPayload::Str(k) => Some(map.contains_key(k)),
+                    _ => None,
+                })
+                .unwrap_or(false),
+            Some(HeapPayload::Str(s)) => needle
+                .as_obj()
+                .and_then(|nid| self.heap.get(nid))
+                .and_then(|p| match p {
+                    HeapPayload::Str(sub) => Some(s.contains(sub.as_str())),
+                    _ => None,
+                })
+                .unwrap_or(false),
+            Some(HeapPayload::Array(items)) => items
+                .iter()
+                .any(|&item| self.eval_cmp(Opcode::Eq, item, needle)),
+            _ => {
+                return Err(RhaiXError::Runtime {
+                    message: "`contains` requires a map, array, or string".to_owned(),
+                });
+            }
+        };
+        Ok(Value::from_bool(found))
+    }
+
+    fn eval_closure_call(
+        &mut self,
+        recv: Value,
+        args: &[Value],
+        module: &CompiledModule,
+    ) -> Result<Value, RhaiXError> {
+        let Some(id) = recv.as_obj() else {
+            return Err(RhaiXError::Runtime {
+                message: "`call` requires a closure receiver".to_owned(),
+            });
+        };
+        let (fn_id, captures) = match self.heap.get(id) {
+            Some(HeapPayload::Closure { fn_id, captures }) => (*fn_id, captures.clone()),
+            _ => {
+                return Err(RhaiXError::Runtime {
+                    message: "`call` requires a closure receiver".to_owned(),
+                });
+            }
+        };
+        let Some(chunk) = module.functions.get(usize::from(fn_id)) else {
+            return Err(RhaiXError::Runtime {
+                message: format!("invalid closure function index {fn_id}"),
+            });
+        };
+        self.exec_chunk(chunk, module, args, &captures)
+    }
+
+    fn format_value(&self, val: Value) -> String {
+        if val.is_unit() {
+            return String::new();
+        }
+        if let Some(b) = val.as_bool() {
+            return b.to_string();
+        }
+        if let Some(i) = self.heap.as_int(val) {
+            return i.to_string();
+        }
+        if let Some(f) = val.as_float() {
+            return f.to_string();
+        }
+        if let Some(id) = val.as_obj()
+            && let Some(payload) = self.heap.get(id)
+        {
+            return match payload {
+                HeapPayload::Str(s) => s.clone(),
+                HeapPayload::BigInt(n) => n.to_string(),
+                HeapPayload::Array(items) => {
+                    let parts: Vec<String> = items.iter().map(|&v| self.format_value(v)).collect();
+                    format!("[{}]", parts.join(", "))
+                }
+                HeapPayload::Map(map) => format!("#{{len={}}}", map.len()),
+                HeapPayload::Shared(inner) => self.format_value(*inner),
+                HeapPayload::Closure { fn_id, .. } => format!("<closure#{fn_id}>"),
+            };
+        }
+        String::new()
     }
 
     fn load_const(&mut self, chunk: &Chunk, cid: usize) -> Result<Value, RhaiXError> {
@@ -459,15 +738,20 @@ impl Vm {
             return Ok(Value::from_float(res));
         }
 
-        if op == Opcode::Add
-            && let (Some(lid), Some(rid)) = (lhs.as_obj(), rhs.as_obj())
-            && let (Some(HeapPayload::Str(ls)), Some(HeapPayload::Str(rs))) =
-                (self.heap.get(lid), self.heap.get(rid))
-        {
-            let mut combined = String::with_capacity(ls.len() + rs.len());
-            combined.push_str(ls);
-            combined.push_str(rs);
-            return Ok(Value::from_obj(self.heap.alloc(HeapPayload::Str(combined))));
+        if op == Opcode::Add {
+            let lhs_is_str = lhs
+                .as_obj()
+                .and_then(|id| self.heap.get(id))
+                .is_some_and(|p| matches!(p, HeapPayload::Str(_)));
+            let rhs_is_str = rhs
+                .as_obj()
+                .and_then(|id| self.heap.get(id))
+                .is_some_and(|p| matches!(p, HeapPayload::Str(_)));
+            if lhs_is_str || rhs_is_str {
+                let mut combined = self.format_value(lhs);
+                combined.push_str(&self.format_value(rhs));
+                return Ok(Value::from_obj(self.heap.alloc(HeapPayload::Str(combined))));
+            }
         }
 
         Err(RhaiXError::Runtime {

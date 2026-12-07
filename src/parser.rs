@@ -148,7 +148,11 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
             }
             if matches!(
                 self.peek().kind,
-                TokenKind::Let | TokenKind::Const | TokenKind::While | TokenKind::Return
+                TokenKind::Let
+                    | TokenKind::Const
+                    | TokenKind::While
+                    | TokenKind::For
+                    | TokenKind::Return
             ) {
                 stmts.push(self.parse_stmt()?);
                 continue;
@@ -226,6 +230,19 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
                     span: start.merge(body.span()),
                 })
             }
+            TokenKind::For => {
+                let start = self.advance().span;
+                let var = self.expect_ident()?;
+                self.expect(&TokenKind::In)?;
+                let iter = self.parse_expr(0)?;
+                let body = self.parse_block_expr()?;
+                Ok(Stmt::For {
+                    var,
+                    iter,
+                    body,
+                    span: start.merge(body.span()),
+                })
+            }
             TokenKind::Return => {
                 let start = self.advance().span;
                 let value = if matches!(
@@ -277,11 +294,44 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
                 self.advance();
                 let field_tok = self.peek().clone();
                 let field = self.expect_ident()?;
-                let key = self.arena.alloc_val(Expr::Str(field, field_tok.span));
-                let span = lhs.span().merge(field_tok.span);
-                lhs = self.arena.alloc_val(Expr::Index {
-                    target: lhs,
-                    index: key,
+                if self.peek().kind == TokenKind::LParen {
+                    self.advance();
+                    let mut args = Vec::new();
+                    while self.peek().kind != TokenKind::RParen {
+                        args.push(self.parse_expr(0)?);
+                        if self.peek().kind == TokenKind::Comma {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    let end = self.expect(&TokenKind::RParen)?.span;
+                    let span = lhs.span().merge(end);
+                    lhs = self.arena.alloc_val(Expr::MethodCall {
+                        target: lhs,
+                        method: field,
+                        args: self.arena.alloc_slice(&args),
+                        span,
+                    });
+                } else {
+                    let key = self.arena.alloc_val(Expr::Str(field, field_tok.span));
+                    let span = lhs.span().merge(field_tok.span);
+                    lhs = self.arena.alloc_val(Expr::Index {
+                        target: lhs,
+                        index: key,
+                        span,
+                    });
+                }
+                continue;
+            }
+            if matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq) && min_bp <= 3 {
+                let inclusive = self.advance().kind == TokenKind::DotDotEq;
+                let end = self.parse_expr(4)?;
+                let span = lhs.span().merge(end.span());
+                lhs = self.arena.alloc_val(Expr::Range {
+                    start: lhs,
+                    end,
+                    inclusive,
                     span,
                 });
                 continue;
@@ -420,6 +470,8 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
             TokenKind::HashBrace => self.parse_map_expr(),
             TokenKind::LBrace => self.parse_block_expr(),
             TokenKind::If => self.parse_if_expr(),
+            TokenKind::Switch => self.parse_switch_expr(),
+            TokenKind::Pipe | TokenKind::OrOr => self.parse_closure_expr(),
             _ => Err(RhaiXError::Parse {
                 span: tok.span,
                 message: format!("unexpected token `{:?}` in expression", tok.kind),
@@ -485,7 +537,11 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             if matches!(
                 self.peek().kind,
-                TokenKind::Let | TokenKind::Const | TokenKind::While | TokenKind::Return
+                TokenKind::Let
+                    | TokenKind::Const
+                    | TokenKind::While
+                    | TokenKind::For
+                    | TokenKind::Return
             ) {
                 stmts.push(self.parse_stmt()?);
                 continue;
@@ -529,6 +585,56 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
             then_branch,
             else_branch,
             span: start.merge(end),
+        }))
+    }
+
+    fn parse_switch_expr(&mut self) -> Result<&'a Expr<'a>, RhaiXError> {
+        let start = self.expect(&TokenKind::Switch)?.span;
+        let scrutinee = self.parse_expr(0)?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut arms = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let pat = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "_") {
+                self.advance();
+                None
+            } else {
+                Some(self.parse_expr(0)?)
+            };
+            self.expect(&TokenKind::FatArrow)?;
+            let body = self.parse_expr(0)?;
+            arms.push((pat, body));
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Ok(self.arena.alloc_val(Expr::Switch {
+            scrutinee,
+            arms: self.arena.alloc_slice(&arms),
+            span: start.merge(end),
+        }))
+    }
+
+    fn parse_closure_expr(&mut self) -> Result<&'a Expr<'a>, RhaiXError> {
+        let tok = self.advance();
+        let mut params = Vec::new();
+        if tok.kind == TokenKind::Pipe {
+            while self.peek().kind != TokenKind::Pipe {
+                params.push(self.expect_ident()?);
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::Pipe)?;
+        }
+        let body = self.parse_expr(0)?;
+        let span = tok.span.merge(body.span());
+        Ok(self.arena.alloc_val(Expr::Closure {
+            params: self.arena.alloc_slice(&params),
+            body,
+            span,
         }))
     }
 
