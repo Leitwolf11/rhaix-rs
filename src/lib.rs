@@ -179,6 +179,18 @@ impl Engine {
         T::from_dynamic(dyn_val)
     }
 
+    /// Sets the maximum number of Tier-0 operations per evaluation (`0` = unlimited).
+    pub const fn set_max_operations(&mut self, max: u64) -> &mut Self {
+        self.vm.set_max_operations(max);
+        self
+    }
+
+    /// Sets the maximum nested function/closure call depth (`0` = unlimited).
+    pub const fn set_max_call_levels(&mut self, max: usize) -> &mut Self {
+        self.vm.set_max_call_levels(max);
+        self
+    }
+
     /// Returns a shared reference to the underlying [`Vm`] and its [`AarcHeap`].
     #[must_use]
     pub const fn vm(&self) -> &Vm {
@@ -294,6 +306,19 @@ mod tests {
         let const_err = engine.eval("const K = 1; K = 2;");
         assert!(const_err.is_err());
         Ok(())
+    }
+
+    #[test]
+    fn enforces_max_operations_and_call_depth_limits() {
+        let mut engine = Engine::new();
+        engine.set_max_operations(500);
+        let loop_err = engine.eval("let i = 0; while true { i += 1; }");
+        assert!(loop_err.is_err());
+
+        let mut rec_engine = Engine::new();
+        rec_engine.set_max_call_levels(16);
+        let rec_err = rec_engine.eval("fn recurse(n) { recurse(n + 1) } recurse(0)");
+        assert!(rec_err.is_err());
     }
 
     #[cfg(feature = "jit")]

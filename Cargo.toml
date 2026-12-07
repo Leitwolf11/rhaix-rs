@@ -8,10 +8,21 @@ edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/Leitwolf11/rhaix-rs"
+documentation = "https://docs.rs/rhaix-rs"
+readme = "README.md"
 authors = ["RhaiX's Contributors"]
 description = "RhaiX: A custom Rhai implementation with a 32/64-bit register VM, AARC + Bacon-Rajan cycle collector, and Tier-1 baseline JIT"
 keywords = ["rhai", "scripting", "vm", "jit", "bytecode"]
 categories = ["compilers", "memory-management", "parser-implementations"]
+exclude = [
+    "fuzz/*",
+    "fuzz-afl/*",
+    ".github/*",
+    ".codacy.yml",
+    "codecov.yml",
+    "git-town.toml",
+    "REUSE.toml",
+]
 
 [lib]
 name = "rhaix"

@@ -37,6 +37,14 @@ pub struct Vm {
     native_indices: FxHashMap<String, u16>,
     /// Active global/scope value slots during script execution.
     globals: Vec<Value>,
+    /// Maximum Tier-0 bytecode operations per `run` (`0` = unlimited).
+    max_operations: u64,
+    /// Executed operations in the current `run`.
+    op_count: u64,
+    /// Maximum nested call depth (`0` = unlimited).
+    max_call_levels: usize,
+    /// Current nested call depth.
+    call_depth: usize,
 }
 
 impl Default for Vm {
@@ -58,7 +66,21 @@ impl Vm {
             natives: Vec::new(),
             native_indices: FxHashMap::default(),
             globals: Vec::new(),
+            max_operations: 0,
+            op_count: 0,
+            max_call_levels: 64,
+            call_depth: 0,
         }
+    }
+
+    /// Sets the maximum number of Tier-0 operations per execution (`0` = unlimited).
+    pub const fn set_max_operations(&mut self, max: u64) {
+        self.max_operations = max;
+    }
+
+    /// Sets the maximum nested function/closure call depth (`0` = unlimited).
+    pub const fn set_max_call_levels(&mut self, max: usize) {
+        self.max_call_levels = max;
     }
 
     /// Registers a type-erased host callback under `name`, replacing any existing binding.
@@ -120,6 +142,8 @@ impl Vm {
             .map(|entry| entry.value.clone().into_value(&mut self.heap))
             .collect();
 
+        self.op_count = 0;
+        self.call_depth = 0;
         let res = self.exec_chunk(&module.entry, module, &[], &[]);
 
         for (entry, &val) in scope.entries_mut().iter_mut().zip(self.globals.iter()) {
@@ -184,6 +208,12 @@ impl Vm {
         args: &[Value],
         captures: &[Value],
     ) -> Result<Value, RhaiXError> {
+        if self.max_call_levels > 0 && self.call_depth >= self.max_call_levels {
+            return Err(RhaiXError::Runtime {
+                message: format!("maximum call depth ({}) exceeded", self.max_call_levels),
+            });
+        }
+        self.call_depth += 1;
         let mut regs: SmallVec<[Value; 32]> =
             smallvec::smallvec![Value::UNIT; usize::from(chunk.max_regs)];
         let param_count = usize::from(chunk.param_count);
@@ -200,6 +230,17 @@ impl Vm {
 
         let mut pc = 0usize;
         let result = loop {
+            if self.max_operations > 0 {
+                self.op_count = self.op_count.saturating_add(1);
+                if self.op_count > self.max_operations {
+                    break Err(RhaiXError::Runtime {
+                        message: format!(
+                            "maximum operation limit ({}) exceeded",
+                            self.max_operations
+                        ),
+                    });
+                }
+            }
             let inst = Instruction::decode(&chunk.code, &mut pc)?;
             let Some(op) = Opcode::from_u16(inst.opcode) else {
                 break Err(RhaiXError::Bytecode {
@@ -236,6 +277,7 @@ impl Vm {
         for v in regs {
             self.heap.dec_value(v);
         }
+        self.call_depth = self.call_depth.saturating_sub(1);
         result
     }
 

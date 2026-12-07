@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: 2026 RhaiX's Contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "rhaix-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bumpalo = "3.17"
+libfuzzer-sys = "0.4"
+rhaix-rs = { path = "..", default-features = false }
+
+[[bin]]
+name = "fuzz_lexer_parser"
+path = "fuzz_targets/fuzz_lexer_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bytecode_decode"
+path = "fuzz_targets/fuzz_bytecode_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vm_eval"
+path = "fuzz_targets/fuzz_vm_eval.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
