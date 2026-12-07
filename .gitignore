@@ -5,4 +5,5 @@
 *.profraw
 *.profdata
 *.swp
+*.pending-snap
 .DS_Store

@@ -328,4 +328,48 @@ mod tests {
         assert_eq!(jit_engine.vm().heap.as_int(jit_val), Some(730));
         Ok(())
     }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn tier1_jit_executes_loops_branches_and_comparisons_identically() -> Result<(), RhaiXError> {
+        let script = r"
+            fn sum_tri(n) {
+                let s = 0;
+                let i = 1;
+                while i <= n {
+                    if i < 5 {
+                        s = s + i * 2;
+                    } else {
+                        s = s + i;
+                    }
+                    i += 1;
+                }
+                s
+            }
+            let total = 0;
+            let k = 0;
+            while k < 6 {
+                total = total + sum_tri(10);
+                k += 1;
+            }
+            total
+        ";
+
+        // Verify `sum_tri` is actually accepted by the Tier-1 baseline JIT emitter.
+        let module = Engine::new().compile(script)?;
+        assert!(jit::compile_baseline(&module.functions[0]).is_some());
+
+        let mut jit_engine = Engine::new();
+        jit_engine.vm_mut().set_jit_threshold(2);
+        let jit_val = jit_engine.eval(script)?;
+
+        let mut interp_engine = Engine::new();
+        interp_engine.vm_mut().set_jit_threshold(u32::MAX);
+        let interp_val = interp_engine.eval(script)?;
+
+        // sum_tri(10) = (1+2+3+4)*2 + (5+6+7+8+9+10) = 20 + 45 = 65; 6 * 65 = 390
+        assert_eq!(jit_val, interp_val);
+        assert_eq!(jit_engine.vm().heap.as_int(jit_val), Some(390));
+        Ok(())
+    }
 }
