@@ -28,6 +28,8 @@ pub enum TokenKind {
     For,
     /// `in`
     In,
+    /// `switch`
+    Switch,
     /// `return`
     Return,
     /// `break`
@@ -72,6 +74,14 @@ pub enum TokenKind {
     Semi,
     /// `.`
     Dot,
+    /// `..`
+    DotDot,
+    /// `..=`
+    DotDotEq,
+    /// `=>`
+    FatArrow,
+    /// `|`
+    Pipe,
 
     // Operators
     /// `+`
@@ -152,6 +162,11 @@ impl<'a> Lexer<'a> {
     pub fn tokenize(mut self) -> Result<Vec<Token>, RhaiXError> {
         let mut tokens = Vec::with_capacity(self.bytes.len() / 4 + 4);
         loop {
+            self.skip_whitespace_and_comments()?;
+            if self.peek() == Some(b'`') {
+                self.lex_template_string(&mut tokens)?;
+                continue;
+            }
             let tok = self.next_token()?;
             let is_eof = tok.kind == TokenKind::Eof;
             tokens.push(tok);
@@ -160,6 +175,148 @@ impl<'a> Lexer<'a> {
             }
         }
         Ok(tokens)
+    }
+
+    fn lex_template_string(&mut self, out: &mut Vec<Token>) -> Result<(), RhaiXError> {
+        let start = self.pos;
+        self.pos += 1; // opening `` ` ``
+        let mut lit = String::new();
+        let mut emitted_any = false;
+        let mut has_interp = false;
+        let open_idx = out.len();
+
+        while let Some(b) = self.peek() {
+            if b == b'`' {
+                self.pos += 1;
+                let end_span = Span::new(start, self.pos);
+                if !has_interp {
+                    out.push(Token {
+                        kind: TokenKind::Str(lit),
+                        span: end_span,
+                    });
+                    return Ok(());
+                }
+                if !lit.is_empty() {
+                    out.push(Token {
+                        kind: TokenKind::Plus,
+                        span: end_span,
+                    });
+                    out.push(Token {
+                        kind: TokenKind::Str(lit),
+                        span: end_span,
+                    });
+                }
+                out.push(Token {
+                    kind: TokenKind::RParen,
+                    span: end_span,
+                });
+                return Ok(());
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let Some(esc) = self.peek() else { break };
+                self.pos += 1;
+                match esc {
+                    b'n' => lit.push('\n'),
+                    b'r' => lit.push('\r'),
+                    b't' => lit.push('\t'),
+                    b'\\' => lit.push('\\'),
+                    b'`' => lit.push('`'),
+                    b'$' => lit.push('$'),
+                    other => lit.push(char::from(other)),
+                }
+                continue;
+            }
+            if b == b'$' && self.peek_next() == Some(b'{') {
+                if !has_interp {
+                    has_interp = true;
+                    out.insert(
+                        open_idx,
+                        Token {
+                            kind: TokenKind::LParen,
+                            span: Span::new(start, start + 1),
+                        },
+                    );
+                }
+                let seg_span = Span::new(start, self.pos);
+                if !lit.is_empty() || !emitted_any {
+                    if emitted_any {
+                        out.push(Token {
+                            kind: TokenKind::Plus,
+                            span: seg_span,
+                        });
+                    }
+                    out.push(Token {
+                        kind: TokenKind::Str(std::mem::take(&mut lit)),
+                        span: seg_span,
+                    });
+                    emitted_any = true;
+                }
+                self.pos += 2; // `${`
+                self.lex_template_interp(emitted_any, out)?;
+                emitted_any = true;
+                continue;
+            }
+            let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+            lit.push(ch);
+            self.pos += ch.len_utf8();
+        }
+        Err(RhaiXError::Lex {
+            span: Span::new(start, self.bytes.len()),
+            message: "unterminated template string literal".to_owned(),
+        })
+    }
+
+    fn lex_template_interp(
+        &mut self,
+        emitted_any: bool,
+        out: &mut Vec<Token>,
+    ) -> Result<(), RhaiXError> {
+        let expr_start = self.pos;
+        let mut depth = 1usize;
+        while let Some(eb) = self.peek() {
+            if eb == b'{' {
+                depth += 1;
+            } else if eb == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            self.pos += 1;
+        }
+        if depth != 0 {
+            return Err(RhaiXError::Lex {
+                span: Span::new(expr_start, self.bytes.len()),
+                message: "unterminated `${...}` interpolation".to_owned(),
+            });
+        }
+        let expr_src = &self.src[expr_start..self.pos];
+        self.pos += 1; // closing `}`
+        let mut sub_tokens = Self::new(expr_src).tokenize()?;
+        if matches!(sub_tokens.last().map(|t| &t.kind), Some(TokenKind::Eof)) {
+            sub_tokens.pop();
+        }
+        let interp_span = Span::new(expr_start, self.pos);
+        if emitted_any {
+            out.push(Token {
+                kind: TokenKind::Plus,
+                span: interp_span,
+            });
+        }
+        out.push(Token {
+            kind: TokenKind::LParen,
+            span: interp_span,
+        });
+        for mut t in sub_tokens {
+            t.span = Span::new(t.span.start + expr_start, t.span.end + expr_start);
+            out.push(t);
+        }
+        out.push(Token {
+            kind: TokenKind::RParen,
+            span: interp_span,
+        });
+        Ok(())
     }
 
     fn peek(&self) -> Option<u8> {
@@ -323,6 +480,7 @@ impl<'a> Lexer<'a> {
             "loop" => TokenKind::Loop,
             "for" => TokenKind::For,
             "in" => TokenKind::In,
+            "switch" => TokenKind::Switch,
             "return" => TokenKind::Return,
             "break" => TokenKind::Break,
             "continue" => TokenKind::Continue,
@@ -388,6 +546,15 @@ impl<'a> Lexer<'a> {
             b',' => TokenKind::Comma,
             b':' => TokenKind::Colon,
             b';' => TokenKind::Semi,
+            b'.' if self.peek() == Some(b'.') => {
+                self.pos += 1;
+                if self.peek() == Some(b'=') {
+                    self.pos += 1;
+                    TokenKind::DotDotEq
+                } else {
+                    TokenKind::DotDot
+                }
+            }
             b'.' => TokenKind::Dot,
             b'%' => TokenKind::Percent,
             b'#' if self.peek() == Some(b'{') => {
@@ -418,6 +585,10 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 TokenKind::EqEq
             }
+            b'=' if self.peek() == Some(b'>') => {
+                self.pos += 1;
+                TokenKind::FatArrow
+            }
             b'=' => TokenKind::Eq,
             b'!' if self.peek() == Some(b'=') => {
                 self.pos += 1;
@@ -442,6 +613,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 TokenKind::OrOr
             }
+            b'|' => TokenKind::Pipe,
             other => {
                 return Err(RhaiXError::Lex {
                     span: Span::new(start, self.pos),

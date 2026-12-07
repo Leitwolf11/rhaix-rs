@@ -152,6 +152,7 @@ impl Dynamic {
                     Self::Map(out)
                 }
                 HeapPayload::Shared(inner) => Self::from_value_depth(heap, *inner, depth + 1),
+                HeapPayload::Closure { .. } => Self::Unit,
             };
         }
         Self::Unit

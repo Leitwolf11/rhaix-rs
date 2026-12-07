@@ -127,6 +127,13 @@ pub enum Opcode {
     StoreShared = 31,
     /// Call registered host function `B` with `C` arguments starting at `R[A + 1]`, storing result in `R[A]`.
     CallNative = 32,
+    /// `R[A] = len(R[B])` for `Array`, `Map`, or `Str`.
+    Len = 33,
+    /// Invoke method named `Const[B]` on receiver `R[A + 1]` with `C` arguments at `R[A + 2..]`,
+    /// storing result in `R[A]`.
+    CallMethod = 34,
+    /// Create closure in `R[A]` referencing function `B` with `C` captured values at `R[A + 1..]`.
+    MakeClosure = 35,
 }
 
 impl Opcode {
@@ -167,6 +174,9 @@ impl Opcode {
             30 => Some(Self::LoadShared),
             31 => Some(Self::StoreShared),
             32 => Some(Self::CallNative),
+            33 => Some(Self::Len),
+            34 => Some(Self::CallMethod),
+            35 => Some(Self::MakeClosure),
             _ => None,
         }
     }

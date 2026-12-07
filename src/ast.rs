@@ -141,6 +141,46 @@ pub enum Expr<'a> {
         /// Source span.
         span: Span,
     },
+    /// Range expression (`start..end` or `start..=end`).
+    Range {
+        /// Inclusive start bound.
+        start: &'a Self,
+        /// End bound.
+        end: &'a Self,
+        /// Whether the end bound is inclusive (`..=`).
+        inclusive: bool,
+        /// Source span.
+        span: Span,
+    },
+    /// Pattern-matching `switch scrutinee { pat => body, _ => default }`.
+    Switch {
+        /// Expression matched against arms.
+        scrutinee: &'a Self,
+        /// Ordered `(pattern, arm_body)` pairs where `None` denotes `_`.
+        arms: &'a [(Option<&'a Self>, &'a Self)],
+        /// Source span.
+        span: Span,
+    },
+    /// Method call (`target.method(arg1, arg2)`).
+    MethodCall {
+        /// Receiver expression.
+        target: &'a Self,
+        /// Method name.
+        method: &'a str,
+        /// Positional arguments.
+        args: &'a [&'a Self],
+        /// Source span.
+        span: Span,
+    },
+    /// Anonymous closure expression (`|a, b| body` or `|| body`).
+    Closure {
+        /// Parameter names.
+        params: &'a [&'a str],
+        /// Closure body expression.
+        body: &'a Self,
+        /// Source span.
+        span: Span,
+    },
 }
 
 impl Expr<'_> {
@@ -162,7 +202,11 @@ impl Expr<'_> {
             | Self::Map { span: s, .. }
             | Self::Index { span: s, .. }
             | Self::Block { span: s, .. }
-            | Self::If { span: s, .. } => *s,
+            | Self::If { span: s, .. }
+            | Self::Range { span: s, .. }
+            | Self::Switch { span: s, .. }
+            | Self::MethodCall { span: s, .. }
+            | Self::Closure { span: s, .. } => *s,
         }
     }
 }
@@ -185,6 +229,17 @@ pub enum Stmt<'a> {
     While {
         /// Loop condition.
         cond: &'a Expr<'a>,
+        /// Loop body block expression.
+        body: &'a Expr<'a>,
+        /// Source span.
+        span: Span,
+    },
+    /// `for var in iter { body }`
+    For {
+        /// Loop variable binding name.
+        var: &'a str,
+        /// Iterable expression (range or array).
+        iter: &'a Expr<'a>,
         /// Loop body block expression.
         body: &'a Expr<'a>,
         /// Source span.

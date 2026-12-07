@@ -251,6 +251,51 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn evaluates_for_switch_const_methods_interpolation_and_closures() -> Result<(), RhaiXError> {
+        let mut engine = Engine::new();
+        engine.register_fn("double", |x: i64| x * 2);
+
+        let res: String = engine.eval_as(
+            r"
+            const BASE = 10;
+            let total = 0;
+            for i in 1..=5 {
+                total += switch i {
+                    1 => BASE,
+                    2 => 20,
+                    _ => i.double(),
+                };
+            }
+            // i=1: 10, i=2: 20, i=3: 6, i=4: 8, i=5: 10 => 54
+
+            let items = [1, 2];
+            let copy = items;
+            copy.push(3);
+            let arr_sum = 0;
+            for v in copy {
+                arr_sum += v;
+            }
+            // items.len() == 2 (CoW preserved), arr_sum == 6
+
+            let acc = 0;
+            let bump = |n| {
+                acc += n;
+                acc
+            };
+            let c1 = bump.call(4);
+            let c2 = bump.call(6);
+
+            `total=${total},orig=${items.len()},sum=${arr_sum},c=${c1}/${c2}`
+            ",
+        )?;
+        assert_eq!(res, "total=54,orig=2,sum=6,c=4/10");
+
+        let const_err = engine.eval("const K = 1; K = 2;");
+        assert!(const_err.is_err());
+        Ok(())
+    }
+
     #[cfg(feature = "jit")]
     #[test]
     fn tier0_and_tier1_jit_produce_identical_results() -> Result<(), RhaiXError> {
