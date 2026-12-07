@@ -85,7 +85,7 @@ impl Dynamic {
 
     /// Returns the inner `&str` if this value is [`Dynamic::Str`].
     #[must_use]
-    pub const fn as_str(&self) -> Option<&str> {
+    pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
@@ -94,7 +94,7 @@ impl Dynamic {
 
     /// Returns the inner slice if this value is [`Dynamic::Array`].
     #[must_use]
-    pub const fn as_array(&self) -> Option<&[Self]> {
+    pub fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(items) => Some(items.as_slice()),
             _ => None,
@@ -132,28 +132,28 @@ impl Dynamic {
         if let Some(f) = val.as_float() {
             return Self::Float(f);
         }
-        if let Some(id) = val.as_obj()
-            && let Some(payload) = heap.get(id)
-        {
-            return match payload {
-                HeapPayload::Str(s) => Self::Str(s.clone()),
-                HeapPayload::BigInt(n) => Self::Int(*n),
-                HeapPayload::Array(items) => Self::Array(
-                    items
-                        .iter()
-                        .map(|&v| Self::from_value_depth(heap, v, depth + 1))
-                        .collect(),
-                ),
-                HeapPayload::Map(map) => {
-                    let mut out = FxHashMap::default();
-                    for (k, &v) in map {
-                        out.insert(k.clone(), Self::from_value_depth(heap, v, depth + 1));
+        if let Some(id) = val.as_obj() {
+            if let Some(payload) = heap.get(id) {
+                return match payload {
+                    HeapPayload::Str(s) => Self::Str(s.clone()),
+                    HeapPayload::BigInt(n) => Self::Int(*n),
+                    HeapPayload::Array(items) => Self::Array(
+                        items
+                            .iter()
+                            .map(|&v| Self::from_value_depth(heap, v, depth + 1))
+                            .collect(),
+                    ),
+                    HeapPayload::Map(map) => {
+                        let mut out = FxHashMap::default();
+                        for (k, &v) in map {
+                            out.insert(k.clone(), Self::from_value_depth(heap, v, depth + 1));
+                        }
+                        Self::Map(out)
                     }
-                    Self::Map(out)
-                }
-                HeapPayload::Shared(inner) => Self::from_value_depth(heap, *inner, depth + 1),
-                HeapPayload::Closure { .. } => Self::Unit,
-            };
+                    HeapPayload::Shared(inner) => Self::from_value_depth(heap, *inner, depth + 1),
+                    HeapPayload::Closure { .. } => Self::Unit,
+                };
+            }
         }
         Self::Unit
     }

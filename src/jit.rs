@@ -12,7 +12,7 @@
 
 use std::ptr::NonNull;
 
-use rustix::mm::{MapFlags, MprotectFlags, ProtFlags, mmap_anonymous, mprotect, munmap};
+use rustix::mm::{mmap_anonymous, mprotect, munmap, MapFlags, MprotectFlags, ProtFlags};
 
 use crate::bytecode::{Instruction, Opcode};
 use crate::compiler::Chunk;
@@ -83,7 +83,7 @@ fn finalize_executable(code: &[u8]) -> Option<JitCode> {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        unsafe extern "C" {
+        extern "C" {
             fn pthread_jit_write_protect_np(enabled: i32);
             fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
         }
@@ -428,10 +428,12 @@ fn emit_aarch64(chunk: &Chunk) -> Option<Vec<u8>> {
             if !(-262_144..=262_143).contains(&delta) {
                 return None;
             }
-            let imm19 = delta.cast_unsigned() & 0x7_FFFF;
+            #[expect(clippy::cast_sign_loss)]
+            let imm19 = (delta as u32) & 0x7_FFFF;
             words[patch_word] = 0x5400_0000 | (imm19 << 5) | cond;
         } else {
-            let imm26 = delta.cast_unsigned() & 0x03FF_FFFF;
+            #[expect(clippy::cast_sign_loss)]
+            let imm26 = (delta as u32) & 0x03FF_FFFF;
             words[patch_word] = 0x1400_0000 | imm26;
         }
     }

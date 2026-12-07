@@ -58,7 +58,11 @@ impl Value {
     /// Creates a boolean [`Value`].
     #[must_use]
     pub const fn from_bool(b: bool) -> Self {
-        if b { Self::TRUE } else { Self::FALSE }
+        if b {
+            Self::TRUE
+        } else {
+            Self::FALSE
+        }
     }
 
     /// Encodes a 48-bit inline signed integer, returning `None` if it requires a heap `BigInt`.
@@ -67,7 +71,8 @@ impl Value {
         if n < INLINE_INT_MIN || n > INLINE_INT_MAX {
             return None;
         }
-        let payload = n.cast_unsigned() & PAYLOAD_MASK;
+        #[expect(clippy::cast_sign_loss)]
+        let payload = (n as u64) & PAYLOAD_MASK;
         Some(Self(TAG_INT | payload))
     }
 
@@ -110,7 +115,8 @@ impl Value {
             return None;
         }
         // Sign-extend from 48 bits to 64 bits.
-        let shifted = (self.0 << 16).cast_signed();
+        #[expect(clippy::cast_possible_wrap)]
+        let shifted = (self.0 << 16) as i64;
         Some(shifted >> 16)
     }
 

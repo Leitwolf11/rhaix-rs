@@ -802,24 +802,24 @@ impl<'m> FnBuilder<'m> {
         ))?;
 
         // Preserve Rhai CoW writeback for mutating receiver methods on named variables.
-        if matches!(method, "push" | "pop")
-            && let Expr::Ident(name, _) = target
-        {
-            if let Some(&slot) = self.locals.get(*name)
-                && !slot.is_const
-            {
-                if slot.is_shared {
-                    self.emit(Instruction::abc(
-                        Opcode::StoreShared,
-                        slot.reg,
-                        recv_slot,
-                        0,
-                    ))?;
-                } else {
-                    self.emit(Instruction::abc(Opcode::Move, slot.reg, recv_slot, 0))?;
+        if matches!(method, "push" | "pop") {
+            if let Expr::Ident(name, _) = target {
+                if let Some(&slot) = self.locals.get(*name) {
+                    if !slot.is_const {
+                        if slot.is_shared {
+                            self.emit(Instruction::abc(
+                                Opcode::StoreShared,
+                                slot.reg,
+                                recv_slot,
+                                0,
+                            ))?;
+                        } else {
+                            self.emit(Instruction::abc(Opcode::Move, slot.reg, recv_slot, 0))?;
+                        }
+                    }
+                } else if let Some(&(slot, false)) = self.env.globals.and_then(|g| g.get(*name)) {
+                    self.emit(Instruction::abx(Opcode::StoreGlobal, recv_slot, slot))?;
                 }
-            } else if let Some(&(slot, false)) = self.env.globals.and_then(|g| g.get(*name)) {
-                self.emit(Instruction::abx(Opcode::StoreGlobal, recv_slot, slot))?;
             }
         }
 

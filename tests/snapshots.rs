@@ -4,7 +4,7 @@
 //! `insta` inline snapshot tests for `RhaiX` AST and 32/64-bit register bytecode output.
 
 use bumpalo::Bump;
-use rhaix::{Engine, RhaiXError, parser};
+use rhaix::{parser, Engine, RhaiXError};
 
 #[test]
 fn snapshot_bytecode_for_loop_and_switch() -> Result<(), RhaiXError> {

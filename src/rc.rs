@@ -271,11 +271,11 @@ impl AarcHeap {
         self.inc_value(item);
         let rc = self.slots.get(arr_id.0 as usize)?.as_ref()?.rc();
         if rc == 1 {
-            if let Some(Some(slot)) = self.slots.get_mut(arr_id.0 as usize)
-                && let HeapPayload::Array(vec) = &mut slot.payload
-            {
-                vec.push(item);
-                return Some(arr_id);
+            if let Some(Some(slot)) = self.slots.get_mut(arr_id.0 as usize) {
+                if let HeapPayload::Array(vec) = &mut slot.payload {
+                    vec.push(item);
+                    return Some(arr_id);
+                }
             }
             return None;
         }
@@ -301,11 +301,11 @@ impl AarcHeap {
     pub fn array_pop_cow(&mut self, arr_id: ObjId) -> Option<(ObjId, Value)> {
         let rc = self.slots.get(arr_id.0 as usize)?.as_ref()?.rc();
         if rc == 1 {
-            if let Some(Some(slot)) = self.slots.get_mut(arr_id.0 as usize)
-                && let HeapPayload::Array(vec) = &mut slot.payload
-            {
-                let popped = vec.pop().unwrap_or(Value::UNIT);
-                return Some((arr_id, popped));
+            if let Some(Some(slot)) = self.slots.get_mut(arr_id.0 as usize) {
+                if let HeapPayload::Array(vec) = &mut slot.payload {
+                    let popped = vec.pop().unwrap_or(Value::UNIT);
+                    return Some((arr_id, popped));
+                }
             }
             return None;
         }
@@ -328,10 +328,13 @@ impl AarcHeap {
     /// Updates a `Shared` cell in place, properly maintaining AARC reference counts.
     pub fn shared_set(&mut self, shared_id: ObjId, new_val: Value) -> bool {
         self.inc_value(new_val);
-        let old_val = if let Some(Some(slot)) = self.slots.get_mut(shared_id.0 as usize)
-            && let HeapPayload::Shared(inner) = &mut slot.payload
-        {
-            std::mem::replace(inner, new_val)
+        let old_val = if let Some(Some(slot)) = self.slots.get_mut(shared_id.0 as usize) {
+            if let HeapPayload::Shared(inner) = &mut slot.payload {
+                std::mem::replace(inner, new_val)
+            } else {
+                self.dec_value(new_val);
+                return false;
+            }
         } else {
             self.dec_value(new_val);
             return false;
@@ -353,13 +356,13 @@ impl AarcHeap {
     }
 
     fn possible_root(&mut self, id: ObjId) {
-        if let Some(Some(slot)) = self.slots.get(id.0 as usize)
-            && slot.color() != Color::Purple
-        {
-            slot.set_color(Color::Purple);
-            if !slot.is_buffered() {
-                slot.set_buffered(true);
-                self.purple_roots.push(id);
+        if let Some(Some(slot)) = self.slots.get(id.0 as usize) {
+            if slot.color() != Color::Purple {
+                slot.set_color(Color::Purple);
+                if !slot.is_buffered() {
+                    slot.set_buffered(true);
+                    self.purple_roots.push(id);
+                }
             }
         }
     }
@@ -370,11 +373,11 @@ impl AarcHeap {
             slot.payload.collect_children(&mut children);
         }
         // Clear slot first to break any self-loops before recursing.
-        if let Some(entry) = self.slots.get_mut(id.0 as usize)
-            && entry.take().is_some()
-        {
-            self.live_count = self.live_count.saturating_sub(1);
-            self.free_list.push(id.0);
+        if let Some(entry) = self.slots.get_mut(id.0 as usize) {
+            if entry.take().is_some() {
+                self.live_count = self.live_count.saturating_sub(1);
+                self.free_list.push(id.0);
+            }
         }
         for child in children {
             self.dec_ref(child);
@@ -463,10 +466,10 @@ impl AarcHeap {
             if let Some(entry) = trial_rc.get_mut(&child) {
                 *entry += 1;
             }
-            if let Some(Some(cslot)) = self.slots.get(child.0 as usize)
-                && cslot.color() != Color::Black
-            {
-                self.scan_black(child, trial_rc);
+            if let Some(Some(cslot)) = self.slots.get(child.0 as usize) {
+                if cslot.color() != Color::Black {
+                    self.scan_black(child, trial_rc);
+                }
             }
         }
     }
@@ -483,11 +486,11 @@ impl AarcHeap {
 
         let reclaimed = white_nodes.len();
         for id in white_nodes {
-            if let Some(entry) = self.slots.get_mut(id.0 as usize)
-                && entry.take().is_some()
-            {
-                self.live_count = self.live_count.saturating_sub(1);
-                self.free_list.push(id.0);
+            if let Some(entry) = self.slots.get_mut(id.0 as usize) {
+                if entry.take().is_some() {
+                    self.live_count = self.live_count.saturating_sub(1);
+                    self.free_list.push(id.0);
+                }
             }
         }
         reclaimed
@@ -527,7 +530,7 @@ mod tests {
     fn cow_array_preserves_original_rhai_value_semantics() {
         let mut heap = AarcHeap::new();
         let a = heap.alloc(HeapPayload::Array(vec![
-            Value::from_inline_int(1).unwrap_or(Value::UNIT),
+            Value::from_inline_int(1).unwrap_or(Value::UNIT)
         ]));
         // `let b = a;` -> rc becomes 2
         heap.inc_ref(a);
