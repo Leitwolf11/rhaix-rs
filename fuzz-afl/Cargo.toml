@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 RhaiX's Contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "rhaix-fuzz-afl"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+afl = "0.15"
+bumpalo = "3.17"
+rhaix-rs = { path = "..", default-features = false }
+
+[workspace]
