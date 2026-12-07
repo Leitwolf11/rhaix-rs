@@ -36,6 +36,59 @@ pub struct Chunk {
     pub constants: Vec<ConstValue>,
 }
 
+impl Chunk {
+    /// Formats a deterministic human-readable disassembly of this bytecode chunk.
+    #[must_use]
+    pub fn disassemble(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "fn {} (params={}, max_regs={}, words={})",
+            self.name,
+            self.param_count,
+            self.max_regs,
+            self.code.len()
+        );
+        let mut pc = 0usize;
+        while pc < self.code.len() {
+            let start = pc;
+            let Ok(inst) = Instruction::decode(&self.code, &mut pc) else {
+                let _ = writeln!(out, "  {start:04}: <invalid>");
+                break;
+            };
+            let width = (pc - start) * 32;
+            let op_name = Opcode::from_u16(inst.opcode)
+                .map_or_else(|| format!("Op({})", inst.opcode), |o| format!("{o:?}"));
+            let _ = match Opcode::from_u16(inst.opcode) {
+                Some(Opcode::LoadInt | Opcode::Jmp | Opcode::JmpIfFalse | Opcode::JmpIfTrue) => {
+                    writeln!(
+                        out,
+                        "  {start:04} [{width}b]: {op_name:<12} r{}, sbx={}",
+                        inst.a,
+                        inst.sbx()
+                    )
+                }
+                Some(Opcode::LoadConst | Opcode::LoadGlobal | Opcode::StoreGlobal) => {
+                    writeln!(
+                        out,
+                        "  {start:04} [{width}b]: {op_name:<12} r{}, bx={}",
+                        inst.a,
+                        inst.bx()
+                    )
+                }
+                _ => writeln!(
+                    out,
+                    "  {start:04} [{width}b]: {op_name:<12} r{}, {}, {}",
+                    inst.a, inst.b, inst.c
+                ),
+            };
+        }
+        out
+    }
+}
+
 /// Complete compiled Rhai module ready for Tier-0 VM execution and Tier-1 JIT compilation.
 #[derive(Debug, Clone)]
 pub struct CompiledModule {
