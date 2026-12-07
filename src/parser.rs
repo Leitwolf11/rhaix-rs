@@ -346,40 +346,41 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
                     | TokenKind::StarEq
                     | TokenKind::SlashEq
             ) && min_bp == 0
-                && let Expr::Ident(name, id_span) = *lhs
             {
-                let op_tok = self.advance();
-                let rhs = self.parse_expr(0)?;
-                let span = id_span.merge(rhs.span());
-                let value = match op_tok.kind {
-                    TokenKind::PlusEq => self.arena.alloc_val(Expr::Binary {
-                        op: BinaryOp::Add,
-                        lhs,
-                        rhs,
-                        span,
-                    }),
-                    TokenKind::MinusEq => self.arena.alloc_val(Expr::Binary {
-                        op: BinaryOp::Sub,
-                        lhs,
-                        rhs,
-                        span,
-                    }),
-                    TokenKind::StarEq => self.arena.alloc_val(Expr::Binary {
-                        op: BinaryOp::Mul,
-                        lhs,
-                        rhs,
-                        span,
-                    }),
-                    TokenKind::SlashEq => self.arena.alloc_val(Expr::Binary {
-                        op: BinaryOp::Div,
-                        lhs,
-                        rhs,
-                        span,
-                    }),
-                    _ => rhs,
-                };
-                lhs = self.arena.alloc_val(Expr::Assign { name, value, span });
-                continue;
+                if let Expr::Ident(name, id_span) = *lhs {
+                    let op_tok = self.advance();
+                    let rhs = self.parse_expr(0)?;
+                    let span = id_span.merge(rhs.span());
+                    let value = match op_tok.kind {
+                        TokenKind::PlusEq => self.arena.alloc_val(Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs,
+                            rhs,
+                            span,
+                        }),
+                        TokenKind::MinusEq => self.arena.alloc_val(Expr::Binary {
+                            op: BinaryOp::Sub,
+                            lhs,
+                            rhs,
+                            span,
+                        }),
+                        TokenKind::StarEq => self.arena.alloc_val(Expr::Binary {
+                            op: BinaryOp::Mul,
+                            lhs,
+                            rhs,
+                            span,
+                        }),
+                        TokenKind::SlashEq => self.arena.alloc_val(Expr::Binary {
+                            op: BinaryOp::Div,
+                            lhs,
+                            rhs,
+                            span,
+                        }),
+                        _ => rhs,
+                    };
+                    lhs = self.arena.alloc_val(Expr::Assign { name, value, span });
+                    continue;
+                }
             }
 
             let Some((op, l_bp, r_bp)) = infix_binding_power(&self.peek().kind) else {

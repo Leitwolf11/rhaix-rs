@@ -249,10 +249,12 @@ impl Instruction {
     #[must_use]
     pub const fn asbx(opcode: Opcode, a: u16, sbx: i32) -> Self {
         if sbx >= -8192 && sbx <= 8191 {
-            let biased = (sbx + 8192).cast_unsigned();
+            #[expect(clippy::cast_sign_loss)]
+            let biased = (sbx + 8192) as u32;
             Self::abx(opcode, a, biased)
         } else {
-            let biased = (sbx + 134_217_728).cast_unsigned();
+            #[expect(clippy::cast_sign_loss)]
+            let biased = (sbx + 134_217_728) as u32;
             let b = ((biased >> 14) & 0x3FFF) as u16;
             let c = (biased & 0x3FFF) as u16;
             Self {
@@ -279,10 +281,12 @@ impl Instruction {
     /// Extracts the signed `sBx` payload.
     #[must_use]
     pub const fn sbx(self) -> i32 {
+        #[expect(clippy::cast_possible_wrap)]
+        let raw = self.bx() as i32;
         if self.aux == 0 {
-            self.bx().cast_signed() - 8192
+            raw - 8192
         } else {
-            self.bx().cast_signed() - 134_217_728
+            raw - 134_217_728
         }
     }
 

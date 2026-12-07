@@ -4,7 +4,7 @@
 [package]
 name = "rhaix-fuzz"
 version = "0.0.0"
-edition = "2024"
+edition = "2021"
 publish = false
 
 [package.metadata]

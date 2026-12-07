@@ -10,6 +10,13 @@ All notable changes to `RhaiX` (`rhaix-rs`) are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-07
+
+### Changed
+- Switched crate, formatter, and fuzz harnesses from Rust Edition 2024 to **Rust Edition 2021**.
+- Lowered MSRV (`rust-version`) from `1.100` to **`1.83`** for broad `crates.io` compatibility
+  and added an MSRV verification job in CI.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

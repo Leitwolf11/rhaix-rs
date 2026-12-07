@@ -12,7 +12,7 @@ use crate::dynamic::Dynamic;
 use crate::error::RhaiXError;
 use crate::host::NativeCallback;
 #[cfg(feature = "jit")]
-use crate::jit::{JitCode, compile_baseline};
+use crate::jit::{compile_baseline, JitCode};
 use crate::rc::{AarcHeap, HeapPayload};
 use crate::scope::Scope;
 use crate::value::Value;
@@ -178,11 +178,11 @@ impl Vm {
         #[cfg(feature = "jit")]
         {
             let count = self.call_counts.get(fn_id).copied().unwrap_or(0);
-            if count >= self.jit_threshold
-                && self.jit_cache.get(fn_id).is_some_and(Option::is_none)
-                && let Some(compiled) = compile_baseline(chunk)
+            if count >= self.jit_threshold && self.jit_cache.get(fn_id).is_some_and(Option::is_none)
             {
-                self.jit_cache[fn_id] = Some(compiled);
+                if let Some(compiled) = compile_baseline(chunk) {
+                    self.jit_cache[fn_id] = Some(compiled);
+                }
             }
             if let Some(Some(jit)) = self.jit_cache.get(fn_id) {
                 let mut regs: SmallVec<[Value; 32]> =
@@ -666,20 +666,21 @@ impl Vm {
         if let Some(f) = val.as_float() {
             return f.to_string();
         }
-        if let Some(id) = val.as_obj()
-            && let Some(payload) = self.heap.get(id)
-        {
-            return match payload {
-                HeapPayload::Str(s) => s.clone(),
-                HeapPayload::BigInt(n) => n.to_string(),
-                HeapPayload::Array(items) => {
-                    let parts: Vec<String> = items.iter().map(|&v| self.format_value(v)).collect();
-                    format!("[{}]", parts.join(", "))
-                }
-                HeapPayload::Map(map) => format!("#{{len={}}}", map.len()),
-                HeapPayload::Shared(inner) => self.format_value(*inner),
-                HeapPayload::Closure { fn_id, .. } => format!("<closure#{fn_id}>"),
-            };
+        if let Some(id) = val.as_obj() {
+            if let Some(payload) = self.heap.get(id) {
+                return match payload {
+                    HeapPayload::Str(s) => s.clone(),
+                    HeapPayload::BigInt(n) => n.to_string(),
+                    HeapPayload::Array(items) => {
+                        let parts: Vec<String> =
+                            items.iter().map(|&v| self.format_value(v)).collect();
+                        format!("[{}]", parts.join(", "))
+                    }
+                    HeapPayload::Map(map) => format!("#{{len={}}}", map.len()),
+                    HeapPayload::Shared(inner) => self.format_value(*inner),
+                    HeapPayload::Closure { fn_id, .. } => format!("<closure#{fn_id}>"),
+                };
+            }
         }
         String::new()
     }
