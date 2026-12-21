@@ -325,6 +325,92 @@ impl AarcHeap {
         Some((self.alloc(HeapPayload::Array(cloned)), popped))
     }
 
+    /// Copy-on-Write helper for `Array` index assignment (`arr[idx] = val`).
+    ///
+    /// Consumes one reference on `arr_id` and returns an owned [`ObjId`] to the updated array,
+    /// or `None` if `arr_id` is not an array or `index` is out of bounds.
+    pub fn array_set_cow(&mut self, arr_id: ObjId, index: usize, new_val: Value) -> Option<ObjId> {
+        let rc = self.slots.get(arr_id.0 as usize)?.as_ref()?.rc();
+        if rc == 1 {
+            self.inc_value(new_val);
+            let old = if let Some(Some(slot)) = self.slots.get_mut(arr_id.0 as usize) {
+                if let HeapPayload::Array(vec) = &mut slot.payload {
+                    if let Some(elem) = vec.get_mut(index) {
+                        std::mem::replace(elem, new_val)
+                    } else {
+                        self.dec_value(new_val);
+                        return None;
+                    }
+                } else {
+                    self.dec_value(new_val);
+                    return None;
+                }
+            } else {
+                self.dec_value(new_val);
+                return None;
+            };
+            self.dec_value(old);
+            return Some(arr_id);
+        }
+        let cloned = match self.get(arr_id)? {
+            HeapPayload::Array(vec) if index < vec.len() => {
+                let mut next = vec.clone();
+                for (i, &v) in next.iter().enumerate() {
+                    if i != index {
+                        self.inc_value(v);
+                    }
+                }
+                self.inc_value(new_val);
+                next[index] = new_val;
+                next
+            }
+            _ => return None,
+        };
+        self.dec_ref(arr_id);
+        Some(self.alloc(HeapPayload::Array(cloned)))
+    }
+
+    /// Copy-on-Write helper for `Map` key assignment (`map[key] = val` / `map.key = val`).
+    ///
+    /// Consumes one reference on `map_id` and returns an owned [`ObjId`] to the updated map.
+    pub fn map_set_cow(&mut self, map_id: ObjId, key: String, new_val: Value) -> Option<ObjId> {
+        let rc = self.slots.get(map_id.0 as usize)?.as_ref()?.rc();
+        if rc == 1 {
+            self.inc_value(new_val);
+            let prev = if let Some(Some(slot)) = self.slots.get_mut(map_id.0 as usize) {
+                if let HeapPayload::Map(map) = &mut slot.payload {
+                    map.insert(key, new_val)
+                } else {
+                    self.dec_value(new_val);
+                    return None;
+                }
+            } else {
+                self.dec_value(new_val);
+                return None;
+            };
+            if let Some(old) = prev {
+                self.dec_value(old);
+            }
+            return Some(map_id);
+        }
+        let cloned = match self.get(map_id)? {
+            HeapPayload::Map(map) => {
+                let mut next = map.clone();
+                for (k, &v) in &next {
+                    if k != &key {
+                        self.inc_value(v);
+                    }
+                }
+                self.inc_value(new_val);
+                next.insert(key, new_val);
+                next
+            }
+            _ => return None,
+        };
+        self.dec_ref(map_id);
+        Some(self.alloc(HeapPayload::Map(cloned)))
+    }
+
     /// Updates a `Shared` cell in place, properly maintaining AARC reference counts.
     pub fn shared_set(&mut self, shared_id: ObjId, new_val: Value) -> bool {
         self.inc_value(new_val);

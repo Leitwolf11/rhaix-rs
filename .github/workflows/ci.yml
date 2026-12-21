@@ -208,7 +208,7 @@ jobs:
             RANGE="HEAD"
           fi
           while IFS= read -r commit; do
-            if ! git log -1 --format=%B "$commit" | grep -qE '^Signed-off-by: .+ <.+@.+>$'; then
+            if ! grep -qE '^Signed-off-by: .+ <.+@.+>$' < <(git log -1 --format=%B "$commit"); then
               echo "::error::Commit $commit is missing a valid DCO Signed-off-by trailer."
               exit 1
             fi

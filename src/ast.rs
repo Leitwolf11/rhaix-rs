@@ -181,6 +181,17 @@ pub enum Expr<'a> {
         /// Source span.
         span: Span,
     },
+    /// Indexed or property assignment (`target[index] = value` / `target.field = value`).
+    SetIndex {
+        /// Container expression.
+        target: &'a Self,
+        /// Key or integer index expression.
+        index: &'a Self,
+        /// Assigned value expression.
+        value: &'a Self,
+        /// Source span.
+        span: Span,
+    },
 }
 
 impl Expr<'_> {
@@ -206,7 +217,8 @@ impl Expr<'_> {
             | Self::Range { span: s, .. }
             | Self::Switch { span: s, .. }
             | Self::MethodCall { span: s, .. }
-            | Self::Closure { span: s, .. } => *s,
+            | Self::Closure { span: s, .. }
+            | Self::SetIndex { span: s, .. } => *s,
         }
     }
 }
@@ -234,6 +246,13 @@ pub enum Stmt<'a> {
         /// Source span.
         span: Span,
     },
+    /// `loop { body }`
+    Loop {
+        /// Loop body block expression.
+        body: &'a Expr<'a>,
+        /// Source span.
+        span: Span,
+    },
     /// `for var in iter { body }`
     For {
         /// Loop variable binding name.
@@ -242,6 +261,16 @@ pub enum Stmt<'a> {
         iter: &'a Expr<'a>,
         /// Loop body block expression.
         body: &'a Expr<'a>,
+        /// Source span.
+        span: Span,
+    },
+    /// `break;`
+    Break {
+        /// Source span.
+        span: Span,
+    },
+    /// `continue;`
+    Continue {
         /// Source span.
         span: Span,
     },

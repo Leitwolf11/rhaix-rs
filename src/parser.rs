@@ -151,7 +151,10 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
                 TokenKind::Let
                     | TokenKind::Const
                     | TokenKind::While
+                    | TokenKind::Loop
                     | TokenKind::For
+                    | TokenKind::Break
+                    | TokenKind::Continue
                     | TokenKind::Return
             ) {
                 stmts.push(self.parse_stmt()?);
@@ -230,6 +233,36 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
                     span: start.merge(body.span()),
                 })
             }
+            TokenKind::Loop => {
+                let start = self.advance().span;
+                let body = self.parse_block_expr()?;
+                Ok(Stmt::Loop {
+                    body,
+                    span: start.merge(body.span()),
+                })
+            }
+            TokenKind::Break => {
+                let start = self.advance().span;
+                let end = if self.peek().kind == TokenKind::Semi {
+                    self.advance().span
+                } else {
+                    start
+                };
+                Ok(Stmt::Break {
+                    span: start.merge(end),
+                })
+            }
+            TokenKind::Continue => {
+                let start = self.advance().span;
+                let end = if self.peek().kind == TokenKind::Semi {
+                    self.advance().span
+                } else {
+                    start
+                };
+                Ok(Stmt::Continue {
+                    span: start.merge(end),
+                })
+            }
             TokenKind::For => {
                 let start = self.advance().span;
                 let var = self.expect_ident()?;
@@ -291,37 +324,7 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
                 continue;
             }
             if self.peek().kind == TokenKind::Dot {
-                self.advance();
-                let field_tok = self.peek().clone();
-                let field = self.expect_ident()?;
-                if self.peek().kind == TokenKind::LParen {
-                    self.advance();
-                    let mut args = Vec::new();
-                    while self.peek().kind != TokenKind::RParen {
-                        args.push(self.parse_expr(0)?);
-                        if self.peek().kind == TokenKind::Comma {
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    let end = self.expect(&TokenKind::RParen)?.span;
-                    let span = lhs.span().merge(end);
-                    lhs = self.arena.alloc_val(Expr::MethodCall {
-                        target: lhs,
-                        method: field,
-                        args: self.arena.alloc_slice(&args),
-                        span,
-                    });
-                } else {
-                    let key = self.arena.alloc_val(Expr::Str(field, field_tok.span));
-                    let span = lhs.span().merge(field_tok.span);
-                    lhs = self.arena.alloc_val(Expr::Index {
-                        target: lhs,
-                        index: key,
-                        span,
-                    });
-                }
+                lhs = self.parse_dot_postfix(lhs)?;
                 continue;
             }
             if matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq) && min_bp <= 3 {
@@ -335,6 +338,22 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
                     span,
                 });
                 continue;
+            }
+
+            // Indexed / property assignment (`arr[i] = expr` or `map.key = expr`)
+            if self.peek().kind == TokenKind::Eq && min_bp == 0 {
+                if let Expr::Index { target, index, .. } = *lhs {
+                    self.advance();
+                    let value = self.parse_expr(0)?;
+                    let span = lhs.span().merge(value.span());
+                    lhs = self.arena.alloc_val(Expr::SetIndex {
+                        target,
+                        index,
+                        value,
+                        span,
+                    });
+                    continue;
+                }
             }
 
             // Assignment (`ident = expr` or compound `ident += expr`)
@@ -396,6 +415,40 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
         }
 
         Ok(lhs)
+    }
+
+    fn parse_dot_postfix(&mut self, lhs: &'a Expr<'a>) -> Result<&'a Expr<'a>, RhaiXError> {
+        self.advance();
+        let field_tok = self.peek().clone();
+        let field = self.expect_ident()?;
+        if self.peek().kind == TokenKind::LParen {
+            self.advance();
+            let mut args = Vec::new();
+            while self.peek().kind != TokenKind::RParen {
+                args.push(self.parse_expr(0)?);
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            let end = self.expect(&TokenKind::RParen)?.span;
+            let span = lhs.span().merge(end);
+            Ok(self.arena.alloc_val(Expr::MethodCall {
+                target: lhs,
+                method: field,
+                args: self.arena.alloc_slice(&args),
+                span,
+            }))
+        } else {
+            let key = self.arena.alloc_val(Expr::Str(field, field_tok.span));
+            let span = lhs.span().merge(field_tok.span);
+            Ok(self.arena.alloc_val(Expr::Index {
+                target: lhs,
+                index: key,
+                span,
+            }))
+        }
     }
 
     fn parse_prefix(&mut self) -> Result<&'a Expr<'a>, RhaiXError> {
@@ -541,7 +594,10 @@ impl<'a, A: AstArena<'a>> Parser<'a, A> {
                 TokenKind::Let
                     | TokenKind::Const
                     | TokenKind::While
+                    | TokenKind::Loop
                     | TokenKind::For
+                    | TokenKind::Break
+                    | TokenKind::Continue
                     | TokenKind::Return
             ) {
                 stmts.push(self.parse_stmt()?);
