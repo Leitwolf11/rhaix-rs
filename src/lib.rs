@@ -179,6 +179,41 @@ impl Engine {
         T::from_dynamic(dyn_val)
     }
 
+    /// Evaluates a pre-compiled [`CompiledModule`] against `scope`, returning an owned [`Dynamic`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RhaiXError`] on runtime failure.
+    pub fn eval_module(
+        &mut self,
+        module: &CompiledModule,
+        scope: &mut Scope,
+    ) -> Result<Dynamic, RhaiXError> {
+        let val = self.vm.run_with_scope(module, scope)?;
+        let out = Dynamic::from_value(&self.vm.heap, val);
+        self.vm.heap.dec_value(val);
+        Ok(out)
+    }
+
+    /// Invokes a named Rhai `fn` inside a pre-compiled [`CompiledModule`] with `args`,
+    /// converting the return value into `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RhaiXError`] if `name` is not found, execution fails, or conversion fails.
+    pub fn call_fn<T: FromDynamic>(
+        &mut self,
+        module: &CompiledModule,
+        scope: &mut Scope,
+        name: &str,
+        args: &[Dynamic],
+    ) -> Result<T, RhaiXError> {
+        let val = self.vm.call_fn_with_scope(module, scope, name, args)?;
+        let out = Dynamic::from_value(&self.vm.heap, val);
+        self.vm.heap.dec_value(val);
+        T::from_dynamic(out)
+    }
+
     /// Sets the maximum number of Tier-0 operations per evaluation (`0` = unlimited).
     pub const fn set_max_operations(&mut self, max: u64) -> &mut Self {
         self.vm.set_max_operations(max);
@@ -319,6 +354,60 @@ mod tests {
         rec_engine.set_max_call_levels(16);
         let rec_err = rec_engine.eval("fn recurse(n) { recurse(n + 1) } recurse(0)");
         assert!(rec_err.is_err());
+    }
+
+    #[test]
+    fn evaluates_loop_break_continue_set_index_cow_and_call_fn() -> Result<(), RhaiXError> {
+        let mut engine = Engine::new();
+        let module = engine.compile(
+            r"
+            fn layout_score(n, bonus) {
+                let sum = 0;
+                let i = 0;
+                loop {
+                    i += 1;
+                    if i == 3 { continue; }
+                    if i > n { break; }
+                    sum += i;
+                }
+                sum + bonus
+            }
+
+            let arr = [10, 20, 30];
+            let arr_copy = arr;
+            arr_copy[1] = 99;
+
+            let cfg = #{ gaps: 8, title: `old` };
+            let cfg_copy = cfg;
+            cfg_copy.gaps = 16;
+            cfg_copy[`title`] = `new`;
+
+            let odd_sum = 0;
+            for k in 1..=6 {
+                if k % 2 == 0 { continue; }
+                odd_sum += k;
+            }
+
+            `${arr[1]}/${arr_copy[1]}/${cfg.gaps}/${cfg_copy.gaps}/${cfg_copy.title}/${odd_sum}`
+            ",
+        )?;
+
+        let mut scope = Scope::new();
+        let summary = engine.eval_module(&module, &mut scope)?;
+        assert_eq!(summary.as_str(), Some("20/99/8/16/new/9"));
+
+        // Invoke `layout_score(5, 100)` directly from Rust: (1 + 2 + 4 + 5) + 100 = 112
+        let result: i64 = engine.call_fn(
+            &module,
+            &mut scope,
+            "layout_score",
+            &[Dynamic::Int(5), Dynamic::Int(100)],
+        )?;
+        assert_eq!(result, 112);
+
+        // `break` outside a loop must fail at compile time.
+        assert!(engine.compile("break;").is_err());
+        Ok(())
     }
 
     #[cfg(feature = "jit")]

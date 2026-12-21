@@ -159,6 +159,62 @@ impl Vm {
         res
     }
 
+    /// Invokes a named function defined inside `module` with `args`, synchronizing `scope`
+    /// globals before and after execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RhaiXError::Runtime`] if `name` is not defined in `module` or if execution fails.
+    pub fn call_fn_with_scope(
+        &mut self,
+        module: &CompiledModule,
+        scope: &mut Scope,
+        name: &str,
+        args: &[Dynamic],
+    ) -> Result<Value, RhaiXError> {
+        let Some(&fn_id) = module.fn_indices.get(name) else {
+            return Err(RhaiXError::Runtime {
+                message: format!("function `{name}` not found in compiled module"),
+            });
+        };
+        self.call_counts.resize(module.functions.len(), 0);
+        #[cfg(feature = "jit")]
+        while self.jit_cache.len() < module.functions.len() {
+            self.jit_cache.push(None);
+        }
+
+        let prev_globals = std::mem::take(&mut self.globals);
+        self.globals = scope
+            .entries()
+            .iter()
+            .map(|entry| entry.value.clone().into_value(&mut self.heap))
+            .collect();
+
+        let vm_args: SmallVec<[Value; 8]> = args
+            .iter()
+            .map(|d| d.clone().into_value(&mut self.heap))
+            .collect();
+
+        self.op_count = 0;
+        self.call_depth = 0;
+        let res = self.call_function(usize::from(fn_id), module, &vm_args);
+
+        for v in vm_args {
+            self.heap.dec_value(v);
+        }
+        for (entry, &val) in scope.entries_mut().iter_mut().zip(self.globals.iter()) {
+            if !entry.is_const {
+                entry.value = Dynamic::from_value(&self.heap, val);
+            }
+        }
+        let finished_globals = std::mem::replace(&mut self.globals, prev_globals);
+        for v in finished_globals {
+            self.heap.dec_value(v);
+        }
+
+        res
+    }
+
     fn call_function(
         &mut self,
         fn_id: usize,
@@ -354,6 +410,9 @@ impl Vm {
                 self.heap.inc_value(v);
                 self.write_reg(regs, inst.a, v);
             }
+            Opcode::SetIndex => {
+                self.exec_set_index(regs, inst)?;
+            }
             Opcode::Len => {
                 let v = self.eval_len(regs[usize::from(inst.b)])?;
                 self.write_reg(regs, inst.a, v);
@@ -441,6 +500,63 @@ impl Vm {
         let old = std::mem::replace(target, val);
         self.heap.dec_value(old);
         Ok(())
+    }
+
+    fn exec_set_index(&mut self, regs: &mut [Value], inst: Instruction) -> Result<(), RhaiXError> {
+        let container = regs[usize::from(inst.a)];
+        let index = regs[usize::from(inst.b)];
+        let new_val = regs[usize::from(inst.c)];
+        let Some(id) = container.as_obj() else {
+            return Err(RhaiXError::Runtime {
+                message: "cannot index-assign into primitive value".to_owned(),
+            });
+        };
+        let is_array = matches!(self.heap.get(id), Some(HeapPayload::Array(_)));
+        let is_map = matches!(self.heap.get(id), Some(HeapPayload::Map(_)));
+
+        if is_array {
+            let Some(raw_idx) = self.heap.as_int(index) else {
+                return Err(RhaiXError::Runtime {
+                    message: "array index must be an integer".to_owned(),
+                });
+            };
+            let Ok(idx) = usize::try_from(raw_idx) else {
+                return Err(RhaiXError::Runtime {
+                    message: format!("negative array index {raw_idx}"),
+                });
+            };
+            let Some(updated) = self.heap.array_set_cow(id, idx, new_val) else {
+                return Err(RhaiXError::Runtime {
+                    message: format!("array index {idx} out of bounds"),
+                });
+            };
+            regs[usize::from(inst.a)] = Value::from_obj(updated);
+            return Ok(());
+        }
+
+        if is_map {
+            let key = index
+                .as_obj()
+                .and_then(|kid| self.heap.get(kid))
+                .and_then(|p| match p {
+                    HeapPayload::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| RhaiXError::Runtime {
+                    message: "map key must be a string".to_owned(),
+                })?;
+            let Some(updated) = self.heap.map_set_cow(id, key, new_val) else {
+                return Err(RhaiXError::Runtime {
+                    message: "failed to update map entry".to_owned(),
+                });
+            };
+            regs[usize::from(inst.a)] = Value::from_obj(updated);
+            return Ok(());
+        }
+
+        Err(RhaiXError::Runtime {
+            message: "cannot index-assign into non-collection value".to_owned(),
+        })
     }
 
     fn eval_len(&mut self, val: Value) -> Result<Value, RhaiXError> {

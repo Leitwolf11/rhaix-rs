@@ -222,6 +222,12 @@ struct LocalSlot {
     is_shared: bool,
 }
 
+#[derive(Debug, Default)]
+struct LoopContext {
+    continue_jmps: Vec<usize>,
+    break_jmps: Vec<usize>,
+}
+
 struct FnBuilder<'m> {
     name: String,
     param_count: u16,
@@ -234,6 +240,7 @@ struct FnBuilder<'m> {
     env: &'m CompileEnv<'m>,
     base_fn_count: usize,
     closure_chunks: &'m mut Vec<Chunk>,
+    loop_stack: Vec<LoopContext>,
 }
 
 impl<'m> FnBuilder<'m> {
@@ -257,6 +264,7 @@ impl<'m> FnBuilder<'m> {
             env,
             base_fn_count,
             closure_chunks,
+            loop_stack: Vec::new(),
         }
     }
 
@@ -302,6 +310,16 @@ impl<'m> FnBuilder<'m> {
 
     fn patch_jump(&mut self, pos: usize, opcode: Opcode, reg_a: u16) -> Result<(), RhaiXError> {
         let target = self.code.len();
+        self.patch_jump_to(pos, target, opcode, reg_a)
+    }
+
+    fn patch_jump_to(
+        &mut self,
+        pos: usize,
+        target: usize,
+        opcode: Opcode,
+        reg_a: u16,
+    ) -> Result<(), RhaiXError> {
         let delta = i32::try_from(target)
             .unwrap_or(0)
             .saturating_sub(i32::try_from(pos + 1).unwrap_or(0));
@@ -313,6 +331,22 @@ impl<'m> FnBuilder<'m> {
             });
         }
         self.code[pos] = patched[0];
+        Ok(())
+    }
+
+    fn finish_loop_ctx(
+        &mut self,
+        continue_target: usize,
+        break_target: usize,
+    ) -> Result<(), RhaiXError> {
+        if let Some(ctx) = self.loop_stack.pop() {
+            for pos in ctx.continue_jmps {
+                self.patch_jump_to(pos, continue_target, Opcode::Jmp, 0)?;
+            }
+            for pos in ctx.break_jmps {
+                self.patch_jump_to(pos, break_target, Opcode::Jmp, 0)?;
+            }
+        }
         Ok(())
     }
 
@@ -340,16 +374,54 @@ impl<'m> FnBuilder<'m> {
                 let loop_start = self.code.len();
                 let cond_reg = self.compile_expr(cond)?;
                 let exit_jmp = self.emit_jump_placeholder(Opcode::JmpIfFalse, cond_reg)?;
+                self.loop_stack.push(LoopContext::default());
                 let _ = self.compile_expr(body)?;
                 let back_offset = i32::try_from(loop_start)
                     .unwrap_or(0)
                     .saturating_sub(i32::try_from(self.code.len() + 1).unwrap_or(0));
                 self.emit(Instruction::asbx(Opcode::Jmp, 0, back_offset))?;
+                let loop_end = self.code.len();
                 self.patch_jump(exit_jmp, Opcode::JmpIfFalse, cond_reg)?;
+                self.finish_loop_ctx(loop_start, loop_end)?;
+            }
+            Stmt::Loop { body, .. } => {
+                let loop_start = self.code.len();
+                self.loop_stack.push(LoopContext::default());
+                let _ = self.compile_expr(body)?;
+                let back_offset = i32::try_from(loop_start)
+                    .unwrap_or(0)
+                    .saturating_sub(i32::try_from(self.code.len() + 1).unwrap_or(0));
+                self.emit(Instruction::asbx(Opcode::Jmp, 0, back_offset))?;
+                let loop_end = self.code.len();
+                self.finish_loop_ctx(loop_start, loop_end)?;
             }
             Stmt::For {
                 var, iter, body, ..
             } => self.compile_for(var, iter, body)?,
+            Stmt::Break { span } => {
+                if self.loop_stack.is_empty() {
+                    return Err(RhaiXError::Compile {
+                        span: *span,
+                        message: "`break` used outside of a loop".to_owned(),
+                    });
+                }
+                let jmp = self.emit_jump_placeholder(Opcode::Jmp, 0)?;
+                if let Some(ctx) = self.loop_stack.last_mut() {
+                    ctx.break_jmps.push(jmp);
+                }
+            }
+            Stmt::Continue { span } => {
+                if self.loop_stack.is_empty() {
+                    return Err(RhaiXError::Compile {
+                        span: *span,
+                        message: "`continue` used outside of a loop".to_owned(),
+                    });
+                }
+                let jmp = self.emit_jump_placeholder(Opcode::Jmp, 0)?;
+                if let Some(ctx) = self.loop_stack.last_mut() {
+                    ctx.continue_jmps.push(jmp);
+                }
+            }
             Stmt::Return { value, .. } => {
                 let r = if let Some(expr) = value {
                     self.compile_expr(expr)?
@@ -481,6 +553,12 @@ impl<'m> FnBuilder<'m> {
                 ..
             } => self.compile_method_call(target, method, args),
             Expr::Closure { params, body, span } => self.compile_closure(params, body, *span),
+            Expr::SetIndex {
+                target,
+                index,
+                value,
+                span,
+            } => self.compile_set_index(target, index, value, *span),
         }
     }
 
@@ -690,13 +768,17 @@ impl<'m> FnBuilder<'m> {
                     is_shared: false,
                 },
             );
+            self.loop_stack.push(LoopContext::default());
             let _ = self.compile_expr(body)?;
+            let continue_target = self.code.len();
             self.emit(Instruction::abc(Opcode::Add, cur_reg, cur_reg, one_reg))?;
             let back = i32::try_from(loop_start)
                 .unwrap_or(0)
                 .saturating_sub(i32::try_from(self.code.len() + 1).unwrap_or(0));
             self.emit(Instruction::asbx(Opcode::Jmp, 0, back))?;
+            let loop_end = self.code.len();
             self.patch_jump(exit_jmp, Opcode::JmpIfFalse, cond_reg)?;
+            self.finish_loop_ctx(continue_target, loop_end)?;
         } else {
             let arr_reg = self.compile_expr(iter)?;
             let len_reg = self.alloc_reg()?;
@@ -725,13 +807,17 @@ impl<'m> FnBuilder<'m> {
                     is_shared: false,
                 },
             );
+            self.loop_stack.push(LoopContext::default());
             let _ = self.compile_expr(body)?;
+            let continue_target = self.code.len();
             self.emit(Instruction::abc(Opcode::Add, idx_reg, idx_reg, one_reg))?;
             let back = i32::try_from(loop_start)
                 .unwrap_or(0)
                 .saturating_sub(i32::try_from(self.code.len() + 1).unwrap_or(0));
             self.emit(Instruction::asbx(Opcode::Jmp, 0, back))?;
+            let loop_end = self.code.len();
             self.patch_jump(exit_jmp, Opcode::JmpIfFalse, cond_reg)?;
+            self.finish_loop_ctx(continue_target, loop_end)?;
         }
         if let Some(old) = prev {
             self.locals.insert(var.to_owned(), old);
@@ -904,6 +990,55 @@ impl<'m> FnBuilder<'m> {
         self.emit(Instruction::abc(Opcode::MakeClosure, dst, fn_id, cap_count))?;
         Ok(dst)
     }
+
+    fn compile_set_index(
+        &mut self,
+        target: &Expr<'_>,
+        index: &Expr<'_>,
+        value: &Expr<'_>,
+        span: Span,
+    ) -> Result<u16, RhaiXError> {
+        if let Expr::Ident(name, _) = target {
+            if let Some(&slot) = self.locals.get(*name) {
+                if slot.is_const {
+                    return Err(RhaiXError::Compile {
+                        span,
+                        message: format!("cannot mutate constant `{name}`"),
+                    });
+                }
+            } else if let Some(&(_, true)) = self.env.globals.and_then(|g| g.get(*name)) {
+                return Err(RhaiXError::Compile {
+                    span,
+                    message: format!("cannot mutate constant `{name}`"),
+                });
+            }
+        }
+        let target_reg = self.compile_expr(target)?;
+        let idx_reg = self.compile_expr(index)?;
+        let val_reg = self.compile_expr(value)?;
+        let work_reg = self.alloc_reg()?;
+        self.emit(Instruction::abc(Opcode::Move, work_reg, target_reg, 0))?;
+        self.emit(Instruction::abc(
+            Opcode::SetIndex,
+            work_reg,
+            idx_reg,
+            val_reg,
+        ))?;
+
+        if let Expr::Ident(name, _) = target {
+            if let Some(&slot) = self.locals.get(*name) {
+                if slot.is_shared {
+                    self.emit(Instruction::abc(Opcode::StoreShared, slot.reg, work_reg, 0))?;
+                } else {
+                    self.emit(Instruction::abc(Opcode::Move, slot.reg, work_reg, 0))?;
+                }
+            } else if let Some(&(slot, false)) = self.env.globals.and_then(|g| g.get(*name)) {
+                self.emit(Instruction::abx(Opcode::StoreGlobal, work_reg, slot))?;
+            }
+        }
+
+        Ok(val_reg)
+    }
 }
 
 fn collect_free_vars(
@@ -974,10 +1109,13 @@ fn collect_free_vars(
                         collect_free_vars(cond, bound, enclosing, out);
                         collect_free_vars(body, bound, enclosing, out);
                     }
+                    Stmt::Loop { body, .. } => collect_free_vars(body, bound, enclosing, out),
                     Stmt::Return { value: Some(v), .. } => {
                         collect_free_vars(v, bound, enclosing, out);
                     }
-                    Stmt::Return { value: None, .. } => {}
+                    Stmt::Return { value: None, .. }
+                    | Stmt::Break { .. }
+                    | Stmt::Continue { .. } => {}
                 }
             }
             if let Some(t) = tail {
@@ -1011,6 +1149,16 @@ fn collect_free_vars(
             let mut inner_bound = bound.to_vec();
             inner_bound.extend_from_slice(params);
             collect_free_vars(body, &inner_bound, enclosing, out);
+        }
+        Expr::SetIndex {
+            target,
+            index,
+            value,
+            ..
+        } => {
+            collect_free_vars(target, bound, enclosing, out);
+            collect_free_vars(index, bound, enclosing, out);
+            collect_free_vars(value, bound, enclosing, out);
         }
         Expr::Unit(_)
         | Expr::Bool(_, _)
